@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/AnimaInCorpore/WinStats/releases/latest"><b>Download WinStats.exe</b></a>
-  &nbsp;·&nbsp; single file, about 100 KB &nbsp;·&nbsp; nothing to install<br>
+  &nbsp;·&nbsp; single file, about 110 KB &nbsp;·&nbsp; nothing to install<br>
   <sub>The exe is not code-signed, so Windows SmartScreen may warn on first start
   (<i>More info → Run anyway</i>).</sub>
 </p>
@@ -57,6 +57,7 @@ flyout (the `^` arrow): drag them onto the taskbar, or enable them under
   - **Icon size** – normal tray icons, or larger icons on the taskbar (see below)
   - **Icon shows** – CPU: load or temperature; GPU: load or temperature; Disk: used space, active time or temperature
   - **GPU shown** – which graphics adapter the GPU icon follows: the busiest one (default) or a specific GPU
+  - **OASIS cooler** – controls an XMG OASIS liquid cooler over Bluetooth (off by default, see below)
   - **Update interval** – 1, 2 or 5 seconds
   - **Start with Windows**
   - **Task Manager**, **Quit WinStats**
@@ -96,6 +97,29 @@ the taskbar; the tray icons are then hidden. Clicks and menus work the same.
 - If the app buttons leave too little room, the icons shrink to the normal size at most; if not even that
   fits, or the taskbar cannot be read (for example a vertical one), the normal tray icons come back.
   **Icon size** then says why at the bottom of its menu.
+
+### OASIS cooler
+
+Right-click → **OASIS cooler** sets fan and pump of an XMG OASIS liquid cooler (models LCT21001 and LCT22002;
+tested with LCT22002 only) and its lighting. It is an unofficial replacement for that part of XMG Control Center.
+
+| Mode | Fan | Pump |
+|------|-----|------|
+| **Off** | not controlled | not controlled |
+| **Automatic** | 30 to 100 %, rising from 55 to 85 °C CPU temperature | 60 %, 80 % from 70 °C, 100 % from 80 °C |
+| **Quiet** | 30 % | 60 % |
+| **Balanced** | 60 % | 60 % |
+| **Maximum** | 100 % | 100 % |
+
+- **The cooler slows down or stops when the connection ends.** That happens when WinStats quits or crashes or
+  Bluetooth drops; the CPU then only has its own throttling. WinStats reconnects and says so in the CPU popup.
+- Control Center's service has to be stopped, since only one program can hold the connection; WinStats waits
+  while it runs. Without it Control Center controls neither the laptop's profiles nor its fans.
+- In every mode the cooler goes to full speed at 92 °C and when the CPU temperature is unknown for 30 s.
+- The first search can take a minute or more.
+- **Lighting** offers dark, steady and breathing colors and a colorful tank with a white or color-cycling fan (WinStats
+  changes the fan color itself, every 2 s). Control Center's rotate and rainbow effects are not available.
+- The speeds shown are the ones sent; WinStats does not read the actual fan or pump speed.
 
 ### Power hints
 
@@ -180,11 +204,12 @@ language features.
   and the tray is read through Windows UI Automation. Nothing is injected into Explorer.
 - Settings are stored under `HKCU\Software\WinStats`; "Start with Windows" adds
   an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-- Two diagnostic switches render without starting the tray app:
+- Three diagnostic switches work without starting the tray app:
   `WinStats.exe --preview out.png` draws all widgets and popups into an image
   with English number formatting
   (add a module name such as `CPU` to get just that popup after 45 s of sampling),
-  `WinStats.exe --monitors out.txt` lists the detected monitors and inputs.
+  `WinStats.exe --monitors out.txt` lists the detected monitors and inputs,
+  `WinStats.exe --oasis out.txt` the commands the cooler would get (without Bluetooth).
 
 ## Limitations
 

@@ -20,6 +20,10 @@ using System.Threading;
 using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
+using Windows.Devices.Bluetooth;
+using Windows.Devices.Bluetooth.GenericAttributeProfile;
+using Windows.Devices.Enumeration;
+using Windows.Storage.Streams;
 
 namespace WinStats
 {
@@ -835,6 +839,7 @@ namespace WinStats
             {
                 try { baseMhz = baseFreq.NextValue(); mhz = baseMhz * perf.NextValue() / 100f; } catch { mhz = 0; }
             }
+            if (temp > 0) { Oasis.Temp = temp; Oasis.TempAt = DateTime.UtcNow; }
             watts = 0;
             foreach (PerformanceCounter p in packages)
             {
@@ -873,6 +878,14 @@ namespace WinStats
             if (watts > 0) rows.Add(new[] { "Package power", watts.ToString("0.0") + " W" });
             if (temp > 0) rows.Add(new[] { "Temperature (ACPI)", U.Celsius(temp) });
             rows.Add(new[] { "Uptime", U.Duration(Native.GetTickCount64() / 1000.0) });
+            Oasis cooler = App.Cooler;
+            if (cooler != null && cooler.Mode > 0)
+            {
+                rows.Add(new[] { "Oasis cooler", null });
+                rows.Add(new[] { "Mode", Oasis.Modes[cooler.Mode] });
+                if (cooler.Connected) rows.Add(new[] { "Set to", "Fan " + cooler.Fan + "%, pump " + cooler.Pump + "%" });
+                else rows.Add(new[] { Hint, cooler.State + ". The cooler slows down or stops without a connection." });
+            }
             PowerInfo pw = power;
             if (pw != null)
             {
@@ -2622,6 +2635,267 @@ namespace WinStats
         }
     }
 
+    // XMG OASIS liquid cooler (LCT21001, LCT22002) over Bluetooth LE; off unless chosen in the menu.
+    // The cooler drops its settings when the connection ends, so the connection is held open and the speeds are
+    // sent again every few seconds. Only one program can hold it: not while XMG Control Center's service runs.
+    // Limits: never off, fan from 30 %, pump from 60 %; full speed when no fresh CPU temperature is known.
+    class Oasis
+    {
+        public static readonly string[] Modes = { "Off (not controlled)", "Automatic", "Quiet", "Balanced", "Maximum" };
+        public static readonly string[] Lights = { "Leave as is", "Colorful tank, white fan", "White", "Red", "Green", "Blue",
+            "Breathing white", "Breathing red", "Breathing green", "Breathing blue", "Breathing colors", "Colorful tank, fan cycles colors", "Dark (off)" };
+        const string Key = @"Software\WinStats";
+
+        public static float Temp;            // set by the CPU module
+        public static DateTime TempAt = DateTime.MinValue;
+
+        volatile int mode, light;
+        volatile bool stop;
+        int sentLight = -1;
+        Thread thread;
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
+        public volatile string State = "";
+        public volatile bool Connected;
+        public volatile int Fan, Pump;       // last speeds the cooler accepted, in percent
+
+        public Oasis()
+        {
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key))
+            {
+                mode = Math.Max(0, Math.Min(Modes.Length - 1, Convert.ToInt32(k.GetValue("Oasis", 0))));
+                light = Math.Max(0, Math.Min(Lights.Length - 1, Convert.ToInt32(k.GetValue("OasisLight", 0))));
+            }
+            if (mode > 0) Start();
+        }
+
+        public int Mode { get { return mode; } }
+        public int Light { get { return light; } }
+
+        public void SetMode(int m)
+        {
+            mode = m;
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key)) k.SetValue("Oasis", m);
+            if (m > 0) Start();
+            wake.Set();
+        }
+
+        public void SetLight(int l)
+        {
+            light = l;
+            sentLight = -1;
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key)) k.SetValue("OasisLight", l);
+            wake.Set();
+        }
+
+        void Start()
+        {
+            if (thread != null) return;
+            State = "Connecting";
+            thread = new Thread(Loop);
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
+        public void Stop()
+        {
+            stop = true;
+            wake.Set();
+            if (thread != null) thread.Join(2000);
+        }
+
+        // Speeds for a mode: fan %, pump %, pump voltage code (0 = 11 V, 3 = 8 V).
+        // Full speed in every mode when the temperature is unknown (<= 0) or 92 degrees and more.
+        public static int[] Speeds(int mode, float temp)
+        {
+            if (mode == 4 || temp <= 0 || float.IsNaN(temp) || temp >= 92) return new[] { 100, 100, 0 };
+            if (mode == 2) return new[] { 30, 60, 3 };
+            if (mode == 3) return new[] { 60, 60, 3 };
+            if (temp >= 85) return new[] { 100, 100, 0 };
+            int fan = (int)Math.Round(30 + 70 * Math.Max(0, temp - 55) / 30);   // 30 % up to 55 degrees, 100 % at 85
+            return temp >= 80 ? new[] { fan, 100, 0 } : temp >= 70 ? new[] { fan, 80, 3 } : new[] { fan, 60, 3 };
+        }
+
+        public static byte[] FanFrame(int p) { return new byte[] { 0xFE, 0x1B, 1, (byte)Math.Max(30, Math.Min(100, p)), 0, 0, 0, 0xEF }; }
+        public static byte[] PumpFrame(int p, int v) { return new byte[] { 0xFE, 0x1C, 1, (byte)Math.Max(60, Math.Min(100, p)), (byte)(v == 0 ? 0 : 3), 0, 0, 0xEF }; }
+
+        // Colorful tank with the fan at a hue of 0 to 359 degrees.
+        public static byte[] CycleFrame(int hue)
+        {
+            Func<int, byte> part = delegate(int shift)   // full colors only: 255, ramping over 60 degrees, or 0
+            {
+                int h = (hue + shift) % 360;
+                return (byte)(h < 60 || h >= 300 ? 255 : h < 120 ? 255 * (120 - h) / 60 : h >= 240 ? 255 * (h - 240) / 60 : 0);
+            };
+            return new byte[] { 0xFE, 0x1E, 1, part(0), part(240), part(120), 2, 0xEF };
+        }
+
+        public static byte[] LightFrame(int l)
+        {
+            int color = l >= 6 && l <= 9 ? l - 4 : l;   // breathing uses the same four colors
+            byte r = (byte)(color == 2 || color == 3 ? 255 : 0), g = (byte)(color == 2 || color == 4 ? 255 : 0), b = (byte)(color == 2 || color == 5 ? 255 : 0);
+            int effect = l == 1 ? 2 : l == 10 ? 3 : l >= 6 ? 1 : 0;   // 0 steady, 1 breathing, 2 colorful, 3 breathing colors
+            if (l == 1) r = g = b = 255;   // the colorful effect runs on the tank only, the fan shows this color
+            if (l == 10) g = 128;
+            if (l == 11) return CycleFrame(0);
+            if (l == 12) return new byte[] { 0xFE, 0x1E, 0, 0, 0, 0, 0, 0xEF };   // lighting only; fan and pump keep running
+            return new byte[] { 0xFE, 0x1E, 1, r, g, b, (byte)effect, 0xEF };
+        }
+
+        void Loop()
+        {
+            OasisLink link = null;
+            float held = 0;                      // temperature the automatic mode goes by
+            DateTime heldAt = DateTime.MinValue, sentAt = DateTime.MinValue;
+            int[] last = null;
+            int hue = 0;
+            while (!stop)
+            {
+                try
+                {
+                    if (mode == 0 || ControlCenterRuns())
+                    {
+                        if (link != null) { link.Dispose(); link = null; }
+                        Connected = false;
+                        last = null;
+                        State = mode == 0 ? "" : "Waiting: Control Center's service is running";
+                    }
+                    else
+                    {
+                        if (link == null)
+                        {
+                            State = "Connecting";
+                            link = OasisLink.Open(delegate { State = "Searching for the cooler (up to a minute)"; });
+                            last = null;
+                            sentLight = -1;
+                            if (link == null) State = "Not found (switched off, or used by another app)";
+                        }
+                        if (link != null)
+                        {
+                            // Up at once, down only after 30 s below.
+                            float t = (DateTime.UtcNow - TempAt).TotalSeconds < 30 ? Temp : 0;
+                            if (t <= 0) held = 0;
+                            else if (held <= 0 || t >= held) { held = t; heldAt = DateTime.UtcNow; }
+                            else if ((DateTime.UtcNow - heldAt).TotalSeconds > 30) { held = t; heldAt = DateTime.UtcNow; }
+                            int[] want = Speeds(mode, held);
+                            if (last == null || !want.SequenceEqual(last) || (DateTime.UtcNow - sentAt).TotalSeconds >= 10)
+                            {
+                                link.Send(PumpFrame(want[1], want[2]));
+                                link.Send(FanFrame(want[0]));
+                                Pump = want[1]; Fan = want[0];
+                                last = want;
+                                sentAt = DateTime.UtcNow;
+                            }
+                            int l = light;
+                            if (l == 11) { hue = (hue + 15) % 360; link.Send(CycleFrame(hue)); sentLight = l; }
+                            else if (l > 0 && sentLight != l) { link.Send(LightFrame(l)); sentLight = l; }
+                            Connected = true;
+                            State = "Connected";
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    Connected = false;
+                    last = null;
+                    try { if (link != null) link.Dispose(); } catch { }
+                    link = null;
+                    State = "Connection lost: " + e.Message;
+                }
+                wake.WaitOne(Connected || mode == 0 ? 2000 : 5000);
+            }
+            try { if (link != null) link.Dispose(); } catch { }
+            Connected = false;
+        }
+
+        static bool ControlCenterRuns()
+        {
+            foreach (string n in new[] { "GCUService", "GCUBridge" })
+            {
+                Process[] p = Process.GetProcessesByName(n);
+                foreach (Process x in p) x.Dispose();
+                if (p.Length > 0) return true;
+            }
+            return false;
+        }
+    }
+
+    // The Bluetooth connection, in its own class so the Windows Runtime types only load when used.
+    class OasisLink : IDisposable
+    {
+        BluetoothLEDevice dev;
+        GattDeviceService svc;
+        GattCharacteristic rx;
+
+        static T Wait<T>(Windows.Foundation.IAsyncOperation<T> op, int seconds)
+        {
+            DateTime end = DateTime.UtcNow.AddSeconds(seconds);
+            while (op.Status == Windows.Foundation.AsyncStatus.Started)
+            {
+                if (DateTime.UtcNow > end) { op.Cancel(); throw new TimeoutException("no answer"); }
+                Thread.Sleep(10);
+            }
+            return op.GetResults();
+        }
+
+        // Finds the cooler by its name and opens it; null if there is none or it is in use.
+        public static OasisLink Open(Action searching)
+        {
+            using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\WinStats"))
+            {
+                string known = Convert.ToString(k.GetValue("OasisDevice", ""));
+                OasisLink l = known.Length > 0 ? TryOpen(known) : null;
+                if (l != null) return l;
+                searching();
+                foreach (string selector in new[] {
+                    BluetoothLEDevice.GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus.Connected),
+                    BluetoothLEDevice.GetDeviceSelectorFromPairingState(true), BluetoothLEDevice.GetDeviceSelectorFromPairingState(false) })
+                    foreach (DeviceInformation d in Wait(DeviceInformation.FindAllAsync(selector), 60))
+                    {
+                        if (!Regex.IsMatch(d.Name ?? "", @"LCT2(1001|2002)")) continue;
+                        l = TryOpen(d.Id);
+                        if (l == null) continue;
+                        k.SetValue("OasisDevice", d.Id);
+                        return l;
+                    }
+            }
+            return null;
+        }
+
+        static OasisLink TryOpen(string id)
+        {
+            OasisLink l = new OasisLink();
+            try
+            {
+                l.dev = Wait(BluetoothLEDevice.FromIdAsync(id), 15);
+                if (l.dev != null)
+                {
+                    l.svc = Wait(l.dev.GetGattServicesForUuidAsync(new Guid("6e400001-b5a3-f393-e0a9-e50e24dcca9e"), BluetoothCacheMode.Uncached), 15).Services.FirstOrDefault();
+                    if (l.svc != null)
+                        l.rx = Wait(l.svc.GetCharacteristicsForUuidAsync(new Guid("6e400002-b5a3-f393-e0a9-e50e24dcca9e")), 15).Characteristics.FirstOrDefault();
+                    if (l.rx != null) return l;
+                }
+            }
+            catch { }
+            l.Dispose();
+            return null;
+        }
+
+        public void Send(byte[] frame)
+        {
+            DataWriter w = new DataWriter();
+            w.WriteBytes(frame);
+            GattCommunicationStatus st = Wait(rx.WriteValueAsync(w.DetachBuffer(), GattWriteOption.WriteWithResponse), 10);
+            if (st != GattCommunicationStatus.Success) throw new IOException(st.ToString());
+        }
+
+        public void Dispose()
+        {
+            if (svc != null) svc.Dispose();
+            if (dev != null) dev.Dispose();
+            svc = null; dev = null; rx = null;
+        }
+    }
+
     class App : ApplicationContext
     {
         public static readonly object Sync = new object();
@@ -2641,6 +2915,7 @@ namespace WinStats
         Popup popup = new Popup();
         ContextMenuStrip menu = new ContextMenuStrip();
         TaskbarStrip strip = new TaskbarStrip();
+        public static Oasis Cooler;
         static readonly int[] IconUnits = { 0, 20, 24, 28, 32 };   // 0 = normal tray icons (16)
         Thread worker;
         volatile bool running = true, wantProcs;
@@ -2727,6 +3002,7 @@ namespace WinStats
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key))
                 foreach (Module m in mods.Where(x => x.Readings != null))
                     m.Reading = Math.Max(0, Math.Min(m.Readings.Length - 1, Convert.ToInt32(k.GetValue("Reading." + m.Name, 0))));
+            Cooler = new Oasis();
             BuildMenu();
             foreach (Module m in mods)
             {
@@ -2764,7 +3040,7 @@ namespace WinStats
                 {
                     foreach (Module m in mods)
                     {
-                        if (disabled.Contains(m.Name)) continue;
+                        if (disabled.Contains(m.Name) && !(m is CpuModule && Cooler.Mode > 0)) continue;   // the cooler needs the CPU temperature
                         try { m.Update(dt); } catch { }
                     }
                     if (wantProcs) { try { Procs.Sample(dt); } catch { } }
@@ -2978,6 +3254,33 @@ namespace WinStats
             menu.Items.Add(sizes);
             if (shows.DropDownItems.Count > 0) menu.Items.Add(shows);
             if (gpu != null) { fillGpu(); menu.Items.Add(gpuMenu); }
+            ToolStripMenuItem oasis = new ToolStripMenuItem("OASIS cooler");
+            for (int i = 0; i < Oasis.Modes.Length; i++)
+            {
+                int n = i;
+                ToolStripMenuItem it = new ToolStripMenuItem(Oasis.Modes[i], null, delegate { Cooler.SetMode(n); });
+                it.Tag = n;
+                oasis.DropDownItems.Add(it);
+            }
+            oasis.DropDownItems.Add(new ToolStripSeparator());
+            ToolStripMenuItem lights = new ToolStripMenuItem("Lighting");
+            for (int i = 0; i < Oasis.Lights.Length; i++)
+            {
+                int n = i;
+                lights.DropDownItems.Add(new ToolStripMenuItem(Oasis.Lights[i], null, delegate { Cooler.SetLight(n); }));
+            }
+            oasis.DropDownItems.Add(lights);
+            ToolStripMenuItem oasisState = new ToolStripMenuItem();
+            oasisState.Enabled = false;
+            oasis.DropDownItems.Add(oasisState);
+            oasis.DropDownOpening += delegate
+            {
+                foreach (ToolStripMenuItem it in oasis.DropDownItems.OfType<ToolStripMenuItem>().Where(x => x.Tag != null)) it.Checked = (int)it.Tag == Cooler.Mode;
+                for (int i = 0; i < lights.DropDownItems.Count; i++) ((ToolStripMenuItem)lights.DropDownItems[i]).Checked = i == Cooler.Light;
+                oasisState.Text = Cooler.State;
+                oasisState.Visible = Cooler.Mode > 0;
+            };
+            menu.Items.Add(oasis);
             menu.Items.Add(rate);
             menu.Items.Add(auto);
             menu.Items.Add(new ToolStripSeparator());
@@ -2998,6 +3301,7 @@ namespace WinStats
         void Quit()
         {
             running = false;
+            Cooler.Stop();
             strip.SetSize(0);
             foreach (Module m in mods)
             {
@@ -3087,6 +3391,20 @@ namespace WinStats
                 DisplayModule d = new DisplayModule();
                 d.ScanNow(true);
                 File.WriteAllText(args[1], d.Describe());
+                return;
+            }
+            if (args.Length == 2 && args[0] == "--oasis")   // read-only: the frames the cooler would get, without Bluetooth
+            {
+                StringBuilder sb = new StringBuilder();
+                for (int m = 1; m < Oasis.Modes.Length; m++)
+                    foreach (float t in new[] { 0f, float.NaN, 40f, 55f, 69f, 70f, 79f, 80f, 84f, 85f, 100f })
+                    {
+                        int[] v = Oasis.Speeds(m, t);
+                        sb.AppendLine(Oasis.Modes[m] + " " + t + ": " + BitConverter.ToString(Oasis.FanFrame(v[0])) + "  " + BitConverter.ToString(Oasis.PumpFrame(v[1], v[2])));
+                    }
+                for (int h = 0; h < 360; h += 60) sb.AppendLine("Cycle " + h + ": " + BitConverter.ToString(Oasis.CycleFrame(h)));
+                for (int l = 1; l < Oasis.Lights.Length; l++) sb.AppendLine(Oasis.Lights[l] + ": " + BitConverter.ToString(Oasis.LightFrame(l)));
+                File.WriteAllText(args[1], sb.ToString());
                 return;
             }
             bool created;
