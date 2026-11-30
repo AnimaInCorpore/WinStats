@@ -54,7 +54,7 @@ flyout (the `^` arrow): drag them onto the taskbar, or enable them under
 - **Right-click** any icon:
   - **Modules** – switch individual icons on or off
   - **Widget** – how the icons are drawn (see below)
-  - **Icon size** – normal tray icons, or larger icons next to the tray (see below)
+  - **Icon size** – normal tray icons, or larger icons on the taskbar (see below)
   - **Icon shows** – CPU: load or temperature; GPU: load or temperature; Disk: used space, active time or temperature
   - **GPU shown** – which graphics adapter the GPU icon follows: the busiest one (default) or a specific GPU
   - **Update interval** – 1, 2 or 5 seconds
@@ -87,13 +87,15 @@ superscript `%`; it is readable from 24 px (150 %) upward.
 ### Icon size
 
 Windows draws every tray icon at 16 px (at 100 %) and has no setting to enlarge them. Under right-click →
-**Icon size**, 125 % to 200 % makes WinStats draw its icons itself, in a transparent strip on the free part of
-the taskbar left of the tray; the tray icons are then hidden. Clicks and menus work the same.
+**Icon size**, 125 % to 200 % makes WinStats draw its icons itself, in a transparent strip on a free part of
+the taskbar; the tray icons are then hidden. Clicks and menus work the same.
 
 - The strip sits on the primary taskbar and hides with it and behind full-screen apps.
-- If the app buttons leave too little room, the icons shrink to the normal size at most; on a completely full
-  taskbar they can cover the last app button.
-- If the taskbar cannot be read (for example a vertical one), the normal tray icons come back.
+- On a centered taskbar the strip sits left of Start (right of Widgets, if shown). Where that gives
+  smaller icons, as on a left-aligned taskbar, it sits left of the tray instead.
+- If the app buttons leave too little room, the icons shrink to the normal size at most; if not even that
+  fits, or the taskbar cannot be read (for example a vertical one), the normal tray icons come back.
+  **Icon size** then says why at the bottom of its menu.
 
 ### Power hints
 
@@ -172,8 +174,8 @@ language features.
 - Icons are drawn as vectors at the exact pixel size the taskbar asks for at its
   current DPI (16 px at 100 %, 24 px at 150 %, 32 px at 200 %) and follow the
   light or dark taskbar theme.
-- The larger icons are an ordinary layered window; the space between the app buttons and
-  the tray is read through Windows UI Automation. Nothing is injected into Explorer.
+- The larger icons are an ordinary layered window; the free space around the app buttons
+  and the tray is read through Windows UI Automation. Nothing is injected into Explorer.
 - Settings are stored under `HKCU\Software\WinStats`; "Start with Windows" adds
   an entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 - Two diagnostic switches render without starting the tray app:

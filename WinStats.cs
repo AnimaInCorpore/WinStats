@@ -35,12 +35,13 @@ namespace WinStats
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
         [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
         [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
         [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int n, uint dpi);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
 
-        // The larger icons are a layered window next to the tray, kept directly above the taskbar.
+        // The larger icons are a layered window on the taskbar, kept directly above it.
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
         [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct BLENDFUNCTION { public byte Op, Flags, Alpha, Format; }
@@ -2316,11 +2317,11 @@ namespace WinStats
         }
     }
 
-    // Horizontal space on the taskbar between the app buttons and the tray, read through UI Automation
+    // Horizontal space on the taskbar between the app buttons and the tray, and left of Start, read through UI Automation
     // on a background thread (the taskbar's own window rectangles do not follow the Windows 11 buttons).
     static class TaskbarGap
     {
-        static volatile int[] limits;   // { left, right } in screen pixels
+        static volatile int[] limits;   // { left, right } next to the tray and { left, right } left of Start, in screen pixels
         static volatile bool active;
         static volatile int misses;
         static Thread thread;
@@ -2361,32 +2362,50 @@ namespace WinStats
             IntPtr h = Native.FindWindow("Shell_TrayWnd", null);
             Native.RECT bar;
             if (h == IntPtr.Zero || !Native.GetWindowRect(h, out bar) || bar.Right - bar.Left < bar.Bottom - bar.Top) return null;
+
+            // The classic tray window: the fallback where the tray buttons have other names (Windows 10, older
+            // Windows 11 builds, taskbar replacements). Windows 11 keeps it, but not always where the tray is.
+            IntPtr notify = Native.FindWindowEx(h, IntPtr.Zero, "TrayNotifyWnd", null);
+            Native.RECT nr;
+            int classic = -1;
+            if (notify != IntPtr.Zero && Native.IsWindowVisible(notify) && Native.GetWindowRect(notify, out nr) && nr.Right > nr.Left
+                && nr.Left > bar.Left && nr.Left < bar.Right) classic = nr.Left;
+
             AutomationElement root = AutomationElement.FromHandle(h);
             CacheRequest cache = new CacheRequest();
             cache.Add(AutomationElement.BoundingRectangleProperty);
             cache.Add(AutomationElement.AutomationIdProperty);
             cache.Add(AutomationElement.ClassNameProperty);
             cache.AutomationElementMode = AutomationElementMode.None;
-            int left = bar.Left, right = bar.Right, widgetsLeft = -1, widgetsRight = bar.Left;
+            List<System.Windows.Rect> others = new List<System.Windows.Rect>();
+            int right = bar.Right, widgetsLeft = -1, widgetsRight = bar.Left;
             bool tray = false;
             using (cache.Activate())
                 foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)))
                 {
                     System.Windows.Rect r = e.Cached.BoundingRectangle;
+                    string cls = e.Cached.ClassName ?? "", id = e.Cached.AutomationId ?? "";
                     if (r.IsEmpty || r.Width < 1) continue;
-                    if (e.Cached.ClassName.StartsWith("SystemTray.")) { right = Math.Min(right, (int)r.Left); tray = true; }
-                    else if (e.Cached.AutomationId == "WidgetsButton") { widgetsLeft = (int)r.Left; widgetsRight = (int)r.Right; }
-                    else left = Math.Max(left, (int)r.Right);
+                    if (cls.StartsWith("SystemTray.")) { right = Math.Min(right, (int)r.Left); tray = true; }
+                    else if (id == "WidgetsButton") { widgetsLeft = (int)r.Left; widgetsRight = (int)r.Right; }
+                    else others.Add(r);
                 }
-            if (!tray) return null;
+            if (!tray && classic >= 0) right = classic;
+            if (!tray && classic < 0) return null;
+            // Only buttons left of the tray are app buttons; those inside it (clock, chevron, show desktop) are not.
+            int left = bar.Left, first = right;
+            foreach (System.Windows.Rect r in others)
+                if (r.Left + r.Width / 2 < right) { left = Math.Max(left, (int)r.Right); first = Math.Min(first, (int)r.Left); }
+            int farLeft = bar.Left;
             if (widgetsLeft >= left && widgetsLeft > (bar.Left + bar.Right) / 2) right = Math.Min(right, widgetsLeft);   // sits next to the tray
-            else left = Math.Max(left, widgetsRight);
-            return new[] { left, right };
+            else { left = Math.Max(left, widgetsRight); farLeft = widgetsRight; }
+            // The second space: left of Start on a centered taskbar (empty on a left-aligned one).
+            return new[] { left, right, farLeft, Math.Max(farLeft, first) };
         }
     }
 
     // Draws the module icons larger than the 16 px (at 100 %) Windows gives every tray icon:
-    // a transparent window over the free part of the taskbar, left of the tray.
+    // a transparent window over a free part of the taskbar: left of Start, or else left of the tray.
     class TaskbarStrip : Form
     {
         public Func<List<Module>> Modules;
@@ -2425,8 +2444,10 @@ namespace WinStats
             }
         }
 
-        // The strip stands in for the tray icons, unless the taskbar cannot be read.
-        public bool Replaces { get { return IconUnits > 0 && !TaskbarGap.Failed; } }
+        // The strip stands in for the tray icons, unless the taskbar cannot be read or has no room for them.
+        public bool Replaces { get { return IconUnits > 0 && !TaskbarGap.Failed && fits; } }
+        bool fits = true;
+        public Action Changed;   // Replaces changed outside a refresh
 
         public void SetSize(int units)
         {
@@ -2465,9 +2486,11 @@ namespace WinStats
             Native.RECT bar;
             int[] gap = TaskbarGap.Limits;
             if (gap == null || !Bar(out h, out bar)) { if (Visible) Hide(); return; }
-            if (!Visible || drawnGap == null || gap[0] != drawnGap[0] || gap[1] != drawnGap[1] || bar.Top != drawnBar.Top || bar.Bottom != drawnBar.Bottom)
+            if (!Visible || drawnGap == null || !gap.SequenceEqual(drawnGap) || bar.Top != drawnBar.Top || bar.Bottom != drawnBar.Bottom)
             {
+                bool was = Replaces;
                 lock (App.Sync) Draw();
+                if (Replaces != was && Changed != null) Changed();
                 return;
             }
             // Come back above the taskbar after it was raised, without covering menus and flyouts above it.
@@ -2482,15 +2505,21 @@ namespace WinStats
             IntPtr h;
             Native.RECT bar;
             int[] gap = TaskbarGap.Limits;
-            if (IconUnits == 0) return;
+            if (IconUnits == 0) { Note = null; return; }
+            if (TaskbarGap.Failed) Note = "Taskbar not readable: tray icons used";
             if (gap == null || !Bar(out h, out bar)) { if (Visible) Hide(); return; }
             shown = Modules();
             float s = App.Dpi / 96f;
             int space = (int)Math.Round(Gap * s), edge = (int)Math.Round(4 * s);
-            int icon = Math.Min((int)Math.Round(IconUnits * s), bar.Bottom - bar.Top - 2 * edge);
-            // Too little room: smaller icons, but not below the normal tray size.
-            int room = (gap[1] - gap[0] - 2 * edge) / shown.Count - space;
-            icon = Math.Max((int)Math.Round(16 * s), Math.Min(icon, room));
+            // Left of Start by default (a centered taskbar), next to the tray where that gives larger icons.
+            string noteLeft, noteTray;
+            int left = Fit(IconUnits, s, gap[2], gap[3], bar, shown.Count, out noteLeft);
+            int right = Fit(IconUnits, s, gap[0], gap[1], bar, shown.Count, out noteTray);
+            bool atLeft = left >= right;
+            int icon = atLeft ? left : right;
+            Note = atLeft ? noteLeft : noteTray;
+            fits = icon > 0;
+            if (!fits) { if (Visible) Hide(); drawnGap = gap; drawnBar = bar; return; }
             slot = icon + space;
             int width = slot * shown.Count, height = bar.Bottom - bar.Top;
             using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
@@ -2502,13 +2531,32 @@ namespace WinStats
                         using (Bitmap ic = RenderIcon(shown[i], icon))
                             g.DrawImageUnscaled(ic, i * slot + space / 2, (height - icon) / 2);
                 }
-                Present(bmp, gap[1] - edge - width, bar.Top);
+                Present(bmp, atLeft ? gap[2] + edge : gap[1] - edge - width, bar.Top);
             }
             drawnGap = gap;
             drawnBar = bar;
             if (!Visible) { Show(); Raise(); }
             if (hover != null && tip.GetToolTip(this) != hover.Tooltip) tip.SetToolTip(this, hover.Tooltip);
         }
+
+        // Icon size in pixels for the space from..to, 0 if not even normal-sized icons fit;
+        // a note says why they are smaller than asked for.
+        static int Fit(int units, float s, int from, int to, Native.RECT bar, int count, out string note)
+        {
+            int space = (int)Math.Round(Gap * s), edge = (int)Math.Round(4 * s), normal = (int)Math.Round(16 * s);
+            int want = (int)Math.Round(units * s);
+            int high = Math.Max(normal, Math.Min(want, bar.Bottom - bar.Top - 2 * edge));
+            int room = (to - from - 2 * edge) / Math.Max(1, count) - space;
+            if (room < normal) { note = "Too little room on the taskbar: tray icons used"; return 0; }
+            int icon = Math.Min(high, room);
+            note = null;
+            if (icon < want)
+                note = (room < high ? "Too little room on the taskbar" : "Taskbar too low")
+                    + (icon <= normal ? ": normal size" : ": reduced to " + (int)Math.Round(icon * 100 / (16 * s)) + "%");
+            return icon;
+        }
+
+        public string Note;   // shown in the Icon size menu
 
         void Present(Bitmap bmp, int x, int y)
         {
@@ -2675,6 +2723,7 @@ namespace WinStats
             strip.Modules = () => mods.Where(m => !disabled.Contains(m.Name)).Reverse().ToList();   // the order the tray uses
             strip.RenderIcon = (m, size) => Render(m, size, U.Light("SystemUsesLightTheme") ? Color.Black : Color.White, style);
             strip.LeftClick = Toggle;
+            strip.Changed = RefreshUi;
             strip.RightClick = delegate
             {
                 Native.SetForegroundWindow(menu.Handle);   // so the menu closes when clicking elsewhere
@@ -2715,6 +2764,7 @@ namespace WinStats
             int size = IconSize;
             lock (Sync)
             {
+                strip.Draw();   // first: it decides whether the tray icons are needed
                 foreach (Module m in mods)
                 {
                     if (disabled.Contains(m.Name) || strip.Replaces) continue;
@@ -2729,7 +2779,6 @@ namespace WinStats
                     }
                     m.Tray.Text = m.Tooltip.Length > 63 ? m.Tooltip.Substring(0, 63) : m.Tooltip;
                 }
-                strip.Draw();
                 ShowTrayIcons();
                 wantProcs = popup.Visible && popup.M != null && popup.M.WantsProcesses;
                 if (popup.Visible) popup.RefreshData();
@@ -2830,6 +2879,18 @@ namespace WinStats
                 it.Tag = n;
                 sizes.DropDownItems.Add(it);
             }
+            // Why the icons are smaller than chosen, or back in the tray.
+            ToolStripSeparator noteLine = new ToolStripSeparator();
+            ToolStripMenuItem note = new ToolStripMenuItem();
+            note.Enabled = false;
+            sizes.DropDownItems.Add(noteLine);
+            sizes.DropDownItems.Add(note);
+            sizes.DropDownOpening += delegate
+            {
+                string text = strip.Note;
+                note.Text = text ?? "";
+                note.Visible = noteLine.Visible = text != null;
+            };
 
             int[] secs = { 1, 2, 5 };
             ToolStripMenuItem rate = new ToolStripMenuItem("Update interval");
@@ -2911,7 +2972,7 @@ namespace WinStats
                 foreach (ToolStripMenuItem it in modules.DropDownItems) it.Checked = !disabled.Contains(((Module)it.Tag).Name);
                 for (int i = 0; i < Styles.Length; i++) ((ToolStripMenuItem)widget.DropDownItems[i]).Checked = i == (int)style;
                 percent.Checked = Module.PercentSign;
-                foreach (ToolStripMenuItem it in sizes.DropDownItems) it.Checked = (int)it.Tag == strip.IconUnits;
+                foreach (ToolStripMenuItem it in sizes.DropDownItems.OfType<ToolStripMenuItem>().Where(x => x.Tag != null)) it.Checked = (int)it.Tag == strip.IconUnits;
                 foreach (ToolStripMenuItem it in rate.DropDownItems) it.Checked = (int)it.Tag == interval;
                 auto.Checked = Autostart;
                 if (gpu != null) fillGpu();
