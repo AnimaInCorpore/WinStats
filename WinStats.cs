@@ -769,6 +769,8 @@ namespace WinStats
         int loadPct;
         PerformanceCounter perf, baseFreq;   // clock speed = base frequency x "% Processor Performance", as in Task Manager
         float mhz, baseMhz;
+        PerformanceCounter[] packages = new PerformanceCounter[0];   // CPU package power in mW, where Windows offers it
+        float watts;
 
         public CpuModule()
         {
@@ -806,6 +808,14 @@ namespace WinStats
                 perf.NextValue();
             }
             catch { perf = baseFreq = null; }
+            try
+            {
+                PerformanceCounterCategory em = new PerformanceCounterCategory("Energy Meter");
+                packages = em.GetInstanceNames().Where(x => Regex.IsMatch(x, @"^RAPL_Package\d+_PKG$"))
+                    .Select(x => new PerformanceCounter("Energy Meter", "Power", x)).ToArray();
+                foreach (PerformanceCounter p in packages) p.NextValue();
+            }
+            catch { packages = new PerformanceCounter[0]; }
         }
 
         public override void Update(double dt)
@@ -825,13 +835,18 @@ namespace WinStats
             {
                 try { baseMhz = baseFreq.NextValue(); mhz = baseMhz * perf.NextValue() / 100f; } catch { mhz = 0; }
             }
+            watts = 0;
+            foreach (PerformanceCounter p in packages)
+            {
+                try { watts += p.NextValue() / 1000f; } catch { }
+            }
             if ((DateTime.UtcNow - powerRead).TotalSeconds >= 10)
             {
                 powerRead = DateTime.UtcNow;
                 try { power = PowerInfo.Read(); } catch { power = null; }
             }
             int pct = loadPct;
-            Tooltip = "CPU " + pct + "%" + (mhz > 0 ? ", " + U.Mhz(mhz) : "") + (temp > 0 ? ", " + U.Celsius(temp) : "")
+            Tooltip = "CPU " + pct + "%" + (mhz > 0 ? ", " + U.Mhz(mhz) : "") + (watts > 0 ? ", " + watts.ToString("0") + " W" : "") + (temp > 0 ? ", " + U.Celsius(temp) : "")
                 + (power != null && power.Hints(temp).Count > 0 ? "\n☝ Power hint: click for details" : "");
             if (Reading == 1) { ShowTemperature(temp); return; }
             IconText = pct.ToString(); IconUnit = "%"; BigText = pct + "%";
@@ -855,6 +870,7 @@ namespace WinStats
             rows.Add(new[] { "Usage", loadPct + "%" });
             if (mhz > 0) rows.Add(new[] { "Speed", U.Mhz(mhz) + (baseMhz > 0 ? " (base " + U.Mhz(baseMhz) + ")" : "") });
             rows.Add(new[] { "Logical cores", Environment.ProcessorCount.ToString() });
+            if (watts > 0) rows.Add(new[] { "Package power", watts.ToString("0.0") + " W" });
             if (temp > 0) rows.Add(new[] { "Temperature (ACPI)", U.Celsius(temp) });
             rows.Add(new[] { "Uptime", U.Duration(Native.GetTickCount64() / 1000.0) });
             PowerInfo pw = power;

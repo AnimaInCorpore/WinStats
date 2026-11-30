@@ -32,7 +32,7 @@ It is a single C# file with no dependencies beyond what ships with Windows.
 
 |     | Module  | Tray icon shows | Click opens |
 |:---:|---------|-----------------|-------------|
-| <img src="docs/modules/cpu.png" width="40" alt=""> | **CPU** | Total load or temperature | History, per-core bars, clock speed, temperature, uptime, power plan and mode with hints, top processes |
+| <img src="docs/modules/cpu.png" width="40" alt=""> | **CPU** | Total load or temperature | History, per-core bars, clock speed, package power, temperature, uptime, power plan and mode with hints, top processes |
 | <img src="docs/modules/gpu.png" width="40" alt=""> | **GPU** | Load or temperature of the busiest (hottest) GPU, or of the one you pick | History; per GPU by name: load, clock, memory clock, temperature, power (NVIDIA), fan where reported, dedicated memory; per-app graphics preference hints |
 | <img src="docs/modules/memory.png" width="40" alt=""> | **Memory** | Used RAM in % | History, used / available / committed, top processes |
 | <img src="docs/modules/disk.png" width="40" alt=""> | **Disk** | Used space, active time or temperature of the system drive | Read/write speed, active time, free space of all drives, drive temperatures |
@@ -161,6 +161,8 @@ language features.
   Task Manager shows since the 2025 Windows 11 updates. The older `% Processor Utility`
   also scales by clock speed and reads up to twice as high on CPUs that boost far above
   their base clock; Task Manager offers it as the optional *CPU Utility* column.
+- CPU package power is Windows' "Energy Meter" performance counter, fed by the processor's
+  own power metering (RAPL); no driver or admin rights needed.
 - GPU clocks come from the graphics kernel as well; GPU power in watts comes from
   `nvml.dll`, which the NVIDIA driver installs. The CPU clock is the base frequency
   times the "% Processor Performance" counter, as in Task Manager. Battery power,
@@ -191,6 +193,7 @@ language features.
   kernel driver on Windows. Machines without a thermal zone offer no CPU temperature.
 - Drive temperatures work for internal NVMe and most SATA drives; USB drives
   usually do not report one. GPU temperatures need a WDDM 2.4 or newer driver.
+- CPU package power only appears where Windows has an energy meter for the processor.
 - GPU power is only shown for NVIDIA cards. Laptop GPUs usually report no fan, and
   some integrated GPUs report a fixed clock. Batteries that do not report a cycle
   count or power draw simply leave those rows out. While charging, the battery popup
