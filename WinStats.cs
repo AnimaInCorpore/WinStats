@@ -17,6 +17,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -38,6 +39,23 @@ namespace WinStats
         [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
         [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int n, uint dpi);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
+
+        // The larger icons are a layered window next to the tray, kept directly above the taskbar.
+        [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct BLENDFUNCTION { public byte Op, Flags, Alpha, Format; }
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
+        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint flags);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr o);
+        [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref POINT pos, ref Size size, IntPtr src, ref POINT srcPos, int key, ref BLENDFUNCTION blend, int flags);
 
         // Power plans (powrprof): active scheme, its processor settings and the Windows 11 power mode overlay.
         [DllImport("powrprof.dll")] public static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
@@ -61,6 +79,8 @@ namespace WinStats
         [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
         [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
+
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v, int size);
 
         // DXGI, only to learn each graphics adapter's name, memory size and LUID (the id the GPU counters use).
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -2296,6 +2316,248 @@ namespace WinStats
         }
     }
 
+    // Horizontal space on the taskbar between the app buttons and the tray, read through UI Automation
+    // on a background thread (the taskbar's own window rectangles do not follow the Windows 11 buttons).
+    static class TaskbarGap
+    {
+        static volatile int[] limits;   // { left, right } in screen pixels
+        static volatile bool active;
+        static volatile int misses;
+        static Thread thread;
+
+        public static int[] Limits { get { return limits; } }
+        public static bool Failed { get { return misses >= 5; } }   // no readable horizontal taskbar for a while
+
+        public static bool Active
+        {
+            set
+            {
+                active = value;
+                if (!value || thread != null) return;
+                thread = new Thread(Loop);
+                thread.IsBackground = true;
+                thread.Start();
+            }
+        }
+
+        static void Loop()
+        {
+            while (true)
+            {
+                if (active)
+                {
+                    int[] now = null;
+                    try { now = Measure(); } catch { }
+                    if (now != null) { limits = now; misses = 0; }
+                    else if (misses < 5) misses++;
+                    else limits = null;
+                }
+                Thread.Sleep(1000);
+            }
+        }
+
+        static int[] Measure()
+        {
+            IntPtr h = Native.FindWindow("Shell_TrayWnd", null);
+            Native.RECT bar;
+            if (h == IntPtr.Zero || !Native.GetWindowRect(h, out bar) || bar.Right - bar.Left < bar.Bottom - bar.Top) return null;
+            AutomationElement root = AutomationElement.FromHandle(h);
+            CacheRequest cache = new CacheRequest();
+            cache.Add(AutomationElement.BoundingRectangleProperty);
+            cache.Add(AutomationElement.AutomationIdProperty);
+            cache.Add(AutomationElement.ClassNameProperty);
+            cache.AutomationElementMode = AutomationElementMode.None;
+            int left = bar.Left, right = bar.Right, widgetsLeft = -1, widgetsRight = bar.Left;
+            bool tray = false;
+            using (cache.Activate())
+                foreach (AutomationElement e in root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)))
+                {
+                    System.Windows.Rect r = e.Cached.BoundingRectangle;
+                    if (r.IsEmpty || r.Width < 1) continue;
+                    if (e.Cached.ClassName.StartsWith("SystemTray.")) { right = Math.Min(right, (int)r.Left); tray = true; }
+                    else if (e.Cached.AutomationId == "WidgetsButton") { widgetsLeft = (int)r.Left; widgetsRight = (int)r.Right; }
+                    else left = Math.Max(left, (int)r.Right);
+                }
+            if (!tray) return null;
+            if (widgetsLeft >= left && widgetsLeft > (bar.Left + bar.Right) / 2) right = Math.Min(right, widgetsLeft);   // sits next to the tray
+            else left = Math.Max(left, widgetsRight);
+            return new[] { left, right };
+        }
+    }
+
+    // Draws the module icons larger than the 16 px (at 100 %) Windows gives every tray icon:
+    // a transparent window over the free part of the taskbar, left of the tray.
+    class TaskbarStrip : Form
+    {
+        public Func<List<Module>> Modules;
+        public Func<Module, int, Bitmap> RenderIcon;
+        public Action<Module> LeftClick, RightClick;
+        public int IconUnits;            // icon size in 100 % pixels; 0 = off
+        const int Gap = 8;               // between two icons, in 100 % pixels
+        List<Module> shown = new List<Module>();
+        int slot = 1;
+        Module hover;
+        int[] drawnGap;
+        Native.RECT drawnBar;
+        ToolTip tip = new ToolTip();
+        System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+
+        public TaskbarStrip()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            tip.ShowAlways = true;       // the strip never becomes the active window
+            timer.Interval = 200;
+            timer.Tick += delegate { KeepPlace(); };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x80000 | 0x8000000 | 0x80 | 0x8;   // LAYERED, NOACTIVATE, TOOLWINDOW, TOPMOST
+                return cp;
+            }
+        }
+
+        // The strip stands in for the tray icons, unless the taskbar cannot be read.
+        public bool Replaces { get { return IconUnits > 0 && !TaskbarGap.Failed; } }
+
+        public void SetSize(int units)
+        {
+            IconUnits = units;
+            TaskbarGap.Active = units > 0;
+            timer.Enabled = units > 0;
+            if (units == 0 && Visible) Hide();
+        }
+
+        // False while there is nothing to sit on: no taskbar, an auto-hidden one, or a full-screen app in front.
+        static bool Bar(out IntPtr h, out Native.RECT bar)
+        {
+            bar = new Native.RECT();
+            h = Native.FindWindow("Shell_TrayWnd", null);
+            if (h == IntPtr.Zero || !Native.IsWindowVisible(h) || !Native.GetWindowRect(h, out bar)) return false;
+            int height = bar.Bottom - bar.Top;
+            Rectangle screen = Screen.FromHandle(h).Bounds;
+            if (Math.Min(bar.Bottom, screen.Bottom) - Math.Max(bar.Top, screen.Top) <= height / 2) return false;
+            // Any opaque window above the taskbar that fills the screen. The taskbar's topmost flag is no help: Windows
+            // also clears it for transparent full-screen overlays, which are layered windows and skipped here.
+            for (IntPtr w = Native.GetWindow(h, 3); w != IntPtr.Zero; w = Native.GetWindow(w, 3))   // GW_HWNDPREV
+            {
+                Native.RECT r;
+                int cloaked;
+                if (!Native.IsWindowVisible(w) || (Native.GetWindowLong(w, -20) & 0x80000) != 0 || !Native.GetWindowRect(w, out r)) continue;
+                if (r.Left > screen.Left || r.Top > screen.Top || r.Right < screen.Right || r.Bottom < screen.Bottom) continue;
+                if (Native.DwmGetWindowAttribute(w, 14, out cloaked, 4) == 0 && cloaked != 0) continue;   // DWMWA_CLOAKED
+                return false;
+            }
+            return true;
+        }
+
+        void KeepPlace()
+        {
+            IntPtr h;
+            Native.RECT bar;
+            int[] gap = TaskbarGap.Limits;
+            if (gap == null || !Bar(out h, out bar)) { if (Visible) Hide(); return; }
+            if (!Visible || drawnGap == null || gap[0] != drawnGap[0] || gap[1] != drawnGap[1] || bar.Top != drawnBar.Top || bar.Bottom != drawnBar.Bottom)
+            {
+                lock (App.Sync) Draw();
+                return;
+            }
+            // Come back above the taskbar after it was raised, without covering menus and flyouts above it.
+            for (IntPtr w = Native.GetWindow(Handle, 3); w != IntPtr.Zero; w = Native.GetWindow(w, 3))   // GW_HWNDPREV
+                if (w == h) { Raise(); break; }
+        }
+
+        void Raise() { Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x200); }   // NOSIZE, NOMOVE, NOACTIVATE, NOOWNERZORDER
+
+        public void Draw()
+        {
+            IntPtr h;
+            Native.RECT bar;
+            int[] gap = TaskbarGap.Limits;
+            if (IconUnits == 0) return;
+            if (gap == null || !Bar(out h, out bar)) { if (Visible) Hide(); return; }
+            shown = Modules();
+            float s = App.Dpi / 96f;
+            int space = (int)Math.Round(Gap * s), edge = (int)Math.Round(4 * s);
+            int icon = Math.Min((int)Math.Round(IconUnits * s), bar.Bottom - bar.Top - 2 * edge);
+            // Too little room: smaller icons, but not below the normal tray size.
+            int room = (gap[1] - gap[0] - 2 * edge) / shown.Count - space;
+            icon = Math.Max((int)Math.Round(16 * s), Math.Min(icon, room));
+            slot = icon + space;
+            int width = slot * shown.Count, height = bar.Bottom - bar.Top;
+            using (Bitmap bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.FromArgb(1, 0, 0, 0));   // invisible, but makes the whole slot clickable
+                    for (int i = 0; i < shown.Count; i++)
+                        using (Bitmap ic = RenderIcon(shown[i], icon))
+                            g.DrawImageUnscaled(ic, i * slot + space / 2, (height - icon) / 2);
+                }
+                Present(bmp, gap[1] - edge - width, bar.Top);
+            }
+            drawnGap = gap;
+            drawnBar = bar;
+            if (!Visible) { Show(); Raise(); }
+            if (hover != null && tip.GetToolTip(this) != hover.Tooltip) tip.SetToolTip(this, hover.Tooltip);
+        }
+
+        void Present(Bitmap bmp, int x, int y)
+        {
+            Bounds = new Rectangle(x, y, bmp.Width, bmp.Height);
+            IntPtr screen = Native.GetDC(IntPtr.Zero), mem = Native.CreateCompatibleDC(screen);
+            IntPtr hb = bmp.GetHbitmap(Color.FromArgb(0)), old = Native.SelectObject(mem, hb);
+            try
+            {
+                Native.POINT pos = new Native.POINT(x, y), zero = new Native.POINT(0, 0);
+                Size size = bmp.Size;
+                Native.BLENDFUNCTION blend = new Native.BLENDFUNCTION();
+                blend.Alpha = 255;
+                blend.Format = 1;   // AC_SRC_ALPHA
+                Native.UpdateLayeredWindow(Handle, screen, ref pos, ref size, mem, ref zero, 0, ref blend, 2);
+            }
+            finally
+            {
+                Native.SelectObject(mem, old);
+                Native.DeleteObject(hb);
+                Native.DeleteDC(mem);
+                Native.ReleaseDC(IntPtr.Zero, screen);
+            }
+        }
+
+        Module At(int x)
+        {
+            int i = x / slot;
+            return x >= 0 && i < shown.Count ? shown[i] : null;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            Module m = At(e.X);
+            if (m == hover) return;
+            hover = m;
+            tip.SetToolTip(this, m == null ? "" : m.Tooltip);
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { hover = null; base.OnMouseLeave(e); }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            Module m = At(e.X);
+            if (m == null) return;
+            if (e.Button == MouseButtons.Left) LeftClick(m);
+            else if (e.Button == MouseButtons.Right) RightClick(m);
+        }
+    }
+
     class App : ApplicationContext
     {
         public static readonly object Sync = new object();
@@ -2314,6 +2576,8 @@ namespace WinStats
         Control ui = new Control();
         Popup popup = new Popup();
         ContextMenuStrip menu = new ContextMenuStrip();
+        TaskbarStrip strip = new TaskbarStrip();
+        static readonly int[] IconUnits = { 0, 20, 24, 28, 32 };   // 0 = normal tray icons (16)
         Thread worker;
         volatile bool running = true, wantProcs;
 
@@ -2387,6 +2651,8 @@ namespace WinStats
                 style = (WidgetStyle)Math.Max(0, Math.Min(Styles.Length - 1, Convert.ToInt32(k.GetValue("Style", 0))));
                 interval = Math.Max(1, Math.Min(10, Convert.ToInt32(k.GetValue("Interval", 1))));
                 Module.PercentSign = Convert.ToInt32(k.GetValue("PercentSign", 0)) != 0;
+                int units = Convert.ToInt32(k.GetValue("IconSize", 0));
+                strip.IconUnits = IconUnits.Contains(units) ? units : 0;
             }
             mods = CreateModules();
             GpuModule gpu = mods.OfType<GpuModule>().FirstOrDefault();
@@ -2406,8 +2672,16 @@ namespace WinStats
                 mod.Tray.ContextMenuStrip = menu;
                 mod.Tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Toggle(mod); };
             }
+            strip.Modules = () => mods.Where(m => !disabled.Contains(m.Name)).Reverse().ToList();   // the order the tray uses
+            strip.RenderIcon = (m, size) => Render(m, size, U.Light("SystemUsesLightTheme") ? Color.Black : Color.White, style);
+            strip.LeftClick = Toggle;
+            strip.RightClick = delegate
+            {
+                Native.SetForegroundWindow(menu.Handle);   // so the menu closes when clicking elsewhere
+                menu.Show(Cursor.Position);
+            };
+            strip.SetSize(strip.IconUnits);
             RefreshUi();
-            foreach (Module m in mods) m.Tray.Visible = !disabled.Contains(m.Name);
             worker = new Thread(Loop);
             worker.IsBackground = true;
             worker.Start();
@@ -2443,7 +2717,7 @@ namespace WinStats
             {
                 foreach (Module m in mods)
                 {
-                    if (disabled.Contains(m.Name)) continue;
+                    if (disabled.Contains(m.Name) || strip.Replaces) continue;
                     using (Bitmap bmp = Render(m, size, fg, style))
                     {
                         IntPtr h = bmp.GetHicon();
@@ -2455,8 +2729,20 @@ namespace WinStats
                     }
                     m.Tray.Text = m.Tooltip.Length > 63 ? m.Tooltip.Substring(0, 63) : m.Tooltip;
                 }
+                strip.Draw();
+                ShowTrayIcons();
                 wantProcs = popup.Visible && popup.M != null && popup.M.WantsProcesses;
                 if (popup.Visible) popup.RefreshData();
+            }
+        }
+
+        // With larger icons on the taskbar the tray icons would only repeat them.
+        void ShowTrayIcons()
+        {
+            foreach (Module m in mods)
+            {
+                bool show = !strip.Replaces && !disabled.Contains(m.Name);
+                if (m.Tray.Visible != show) m.Tray.Visible = show;
             }
         }
 
@@ -2487,6 +2773,7 @@ namespace WinStats
                 k.SetValue("Disabled", string.Join(",", disabled.ToArray()));
                 k.SetValue("Style", (int)style);
                 k.SetValue("Interval", interval);
+                k.SetValue("IconSize", strip.IconUnits);
                 k.SetValue("PercentSign", Module.PercentSign ? 1 : 0);
             }
         }
@@ -2521,7 +2808,6 @@ namespace WinStats
                     }
                     Save();
                     RefreshUi();
-                    mod.Tray.Visible = !disabled.Contains(mod.Name);
                 };
                 modules.DropDownItems.Add(it);
             }
@@ -2535,6 +2821,15 @@ namespace WinStats
             widget.DropDownItems.Add(new ToolStripSeparator());
             ToolStripMenuItem percent = new ToolStripMenuItem("Small % sign", null, delegate { Module.PercentSign = !Module.PercentSign; Save(); RefreshUi(); });
             widget.DropDownItems.Add(percent);
+
+            ToolStripMenuItem sizes = new ToolStripMenuItem("Icon size");
+            foreach (int u in IconUnits)
+            {
+                int n = u;
+                ToolStripMenuItem it = new ToolStripMenuItem(n == 0 ? "Normal (tray icons)" : n * 100 / 16 + "%", null, delegate { strip.SetSize(n); Save(); RefreshUi(); });
+                it.Tag = n;
+                sizes.DropDownItems.Add(it);
+            }
 
             int[] secs = { 1, 2, 5 };
             ToolStripMenuItem rate = new ToolStripMenuItem("Update interval");
@@ -2603,6 +2898,7 @@ namespace WinStats
 
             menu.Items.Add(modules);
             menu.Items.Add(widget);
+            menu.Items.Add(sizes);
             if (shows.DropDownItems.Count > 0) menu.Items.Add(shows);
             if (gpu != null) { fillGpu(); menu.Items.Add(gpuMenu); }
             menu.Items.Add(rate);
@@ -2615,6 +2911,7 @@ namespace WinStats
                 foreach (ToolStripMenuItem it in modules.DropDownItems) it.Checked = !disabled.Contains(((Module)it.Tag).Name);
                 for (int i = 0; i < Styles.Length; i++) ((ToolStripMenuItem)widget.DropDownItems[i]).Checked = i == (int)style;
                 percent.Checked = Module.PercentSign;
+                foreach (ToolStripMenuItem it in sizes.DropDownItems) it.Checked = (int)it.Tag == strip.IconUnits;
                 foreach (ToolStripMenuItem it in rate.DropDownItems) it.Checked = (int)it.Tag == interval;
                 auto.Checked = Autostart;
                 if (gpu != null) fillGpu();
@@ -2624,6 +2921,7 @@ namespace WinStats
         void Quit()
         {
             running = false;
+            strip.SetSize(0);
             foreach (Module m in mods)
             {
                 m.Tray.Visible = false;
