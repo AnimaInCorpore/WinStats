@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/AnimaInCorpore/WinStats/releases/latest"><b>Download WinStats.exe</b></a>
-  &nbsp;·&nbsp; single file, about 110 KB &nbsp;·&nbsp; nothing to install<br>
+  &nbsp;·&nbsp; single file, about 122 KiB &nbsp;·&nbsp; nothing to install<br>
   <sub>The exe is not code-signed, so Windows SmartScreen may warn on first start
   (<i>More info → Run anyway</i>).</sub>
 </p>
@@ -21,7 +21,8 @@
   <img src="docs/popups.png" alt="Details popups of the CPU, GPU, memory and battery modules" width="900">
 </p>
 
-It is a single C# file with no dependencies beyond what ships with Windows.
+WinStats builds from a single C# file. It uses Windows and can read extra sensors
+through graphics drivers already on the machine. No extra software is required.
 
 > **Created solely by AI.** All code and documentation in this repository were
 > written by an AI (Claude, via Claude Code) from short prompts; no line was
@@ -33,7 +34,7 @@ It is a single C# file with no dependencies beyond what ships with Windows.
 |     | Module  | Tray icon shows | Click opens |
 |:---:|---------|-----------------|-------------|
 | <img src="docs/modules/cpu.png" width="40" alt=""> | **CPU** | Total load or temperature | History, per-core bars, clock speed, package power, temperature, uptime, power plan and mode with hints, top processes |
-| <img src="docs/modules/gpu.png" width="40" alt=""> | **GPU** | Load or temperature of the busiest (hottest) GPU, or of the one you pick | History; per GPU by name: load, clock, memory clock, temperature, power (NVIDIA), fan where reported, dedicated memory; per-app graphics preference hints |
+| <img src="docs/modules/gpu.png" width="40" alt=""> | **GPU** | Load or temperature of the busiest (hottest) GPU, or of the one you pick | History, per-GPU load, clocks, temperature, hotspot, power, fan, dedicated and shared memory where available, per-app graphics preference hints |
 | <img src="docs/modules/memory.png" width="40" alt=""> | **Memory** | Used RAM in % | History, used / available / committed, top processes |
 | <img src="docs/modules/disk.png" width="40" alt=""> | **Disk** | Used space, active time or temperature of the system drive | Read/write speed, active time, free space of all drives, drive temperatures |
 | <img src="docs/modules/network.png" width="40" alt=""> | **Network** | Upload (red) and download (blue) speed | History, interface, local IP, totals since start |
@@ -58,9 +59,30 @@ flyout (the `^` arrow): drag them onto the taskbar, or enable them under
   - **Icon shows** – CPU: load or temperature; GPU: load or temperature; Disk: used space, active time or temperature
   - **GPU shown** – which graphics adapter the GPU icon follows: the busiest one (default) or a specific GPU
   - **OASIS cooler** – controls an XMG OASIS liquid cooler over Bluetooth (off by default, see below)
-  - **Update interval** – 1, 2 or 5 seconds
+  - **Update interval** – Adaptive (1–5 s) or a fixed 1, 2 or 5 seconds
   - **Start with Windows**
   - **Task Manager**, **Quit WinStats**
+
+CPU and GPU temperature remain selectable when sensors are unavailable at startup.
+The icon shows `-` until a reading is available. The popup identifies the source
+of each temperature and shows `n/a` for missing readings.
+
+### Adaptive polling
+
+New installations start in **Adaptive** mode. Existing installations keep their
+saved interval. To switch, right-click an icon and choose **Update interval → Adaptive (1–5 s)**.
+
+| Interval | When WinStats uses it in Adaptive mode |
+|---|---|
+| 1 second | A details popup is open, OASIS control is enabled, or an active module reported high activity or temperature in the last five seconds |
+| 2 seconds | Light use on AC power |
+| 5 seconds | Light use on battery, with energy saver on, or after a minute without keyboard or mouse input |
+
+Fast sampling takes priority. It starts when a sample shows at least 30% CPU,
+GPU or disk activity, 1 MiB/s of combined network traffic, 80 °C on the CPU or
+GPU, or a 90 °C GPU hotspot. During a quiet period a new workload can take up
+to five seconds to register. Opening a popup shortens the pending wait.
+History charts show samples, so they cover more time at slower rates.
 
 ### Widget styles
 
@@ -115,7 +137,8 @@ tested with LCT22002 only) and its lighting. It is an unofficial replacement for
   Bluetooth drops; the CPU then only has its own throttling. WinStats reconnects and says so in the CPU popup.
 - Control Center's service has to be stopped, since only one program can hold the connection; WinStats waits
   while it runs. Without it Control Center controls neither the laptop's profiles nor its fans.
-- In every mode the cooler goes to full speed at 92 °C and when the CPU temperature is unknown for 30 s.
+- Cooler control always uses the hottest live whole-kelvin ACPI counter, even when the CPU icon uses
+  another source. In every mode the cooler goes to full speed at 92 °C or after 30 s without that counter.
 - The first search can take a minute or more.
 - **Lighting** offers dark, steady and breathing colors and a colorful tank with a white or color-cycling fan (WinStats
   changes the fan color itself, every 2 s). Control Center's rotate and rainbow effects are not available.
@@ -173,22 +196,39 @@ This produces `WinStats.exe` next to the source. Quit a running WinStats first,
 otherwise the file is locked. The compiler is C# 5, so the source avoids newer
 language features.
 
+Run `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests\Sensors.ps1`
+to build a temporary copy and check adaptive polling rules, simulated Intel
+telemetry, missing performance counters and GPU selection. This leaves a
+running WinStats instance alone.
+
 ## How it works
 
 - Readings come from Windows performance counters (CPU, GPU, disk), Win32 calls
   (memory, battery), `NetworkInterface` statistics (network) and `dxva2.dll`
   (monitor control). Nothing is sent anywhere.
-- Temperatures need no driver or administrator rights: the GPU's comes from the
-  graphics kernel (the value Task Manager shows), the drive's from the storage
-  driver (`IOCTL_STORAGE_QUERY_PROPERTY`), the CPU's from the hottest ACPI thermal zone.
+- On supported AMD systems the CPU module reads the driver's CPU temperature
+  sensor. Otherwise it uses the hottest ACPI thermal zone, preferring the
+  high-precision counter. If the counters are unavailable it tries the Windows
+  ACPI WMI provider in the background. Drive temperatures come from the storage driver
+  (`IOCTL_STORAGE_QUERY_PROPERTY`).
 - CPU load is the share of time the cores were busy (`% Processor Time`), the value
   Task Manager shows since the 2025 Windows 11 updates. The older `% Processor Utility`
   also scales by clock speed and reads up to twice as high on CPUs that boost far above
   their base clock; Task Manager offers it as the optional *CPU Utility* column.
 - CPU package power is Windows' "Energy Meter" performance counter, fed by the processor's
   own power metering (RAPL); no driver or admin rights needed.
-- GPU clocks come from the graphics kernel as well; GPU power in watts comes from
-  `nvml.dll`, which the NVIDIA driver installs. The CPU clock is the base frequency
+- GPU temperature and clocks come from the Windows graphics kernel (WDDM).
+  When available, [NVIDIA NVML](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html),
+  [AMD ADL](https://gpuopen-librariesandsdks.github.io/adl/) and
+  [Intel IGCL](https://github.com/intel/drivers.gpu.control-library) supply missing
+  readings, including load, plus extra power and fan data. PCI addresses or Windows
+  adapter IDs match readings to individual cards, including identical models.
+  GPU monitoring works independently of the Windows GPU Engine counters.
+- On supported Intel Arc and integrated GPUs, WinStats can also show memory
+  temperature. It computes GPU watts and fallback load from the change in
+  energy and activity over two timed samples. If the driver exposes only
+  temperature sensors, WinStats tries the GPU sensor and then the device maximum.
+- The CPU clock is the base frequency
   times the "% Processor Performance" counter, as in Task Manager. Battery power,
   capacities and cycle count come from the battery driver.
 - The power plan, processor states and energy saver threshold come from `powrprof.dll`,
@@ -213,13 +253,19 @@ language features.
 
 ## Limitations
 
-- The CPU temperature is the hottest ACPI thermal zone the firmware reports, which is
-  close to but not the CPU's own sensor; reading that (and fan speeds) needs a
-  kernel driver on Windows. Machines without a thermal zone offer no CPU temperature.
+- ACPI zones measure whatever the firmware exposes, which may be far from the
+  CPU die. Windows can deny access to the WMI fallback. Without an accessible
+  zone or a supported AMD CPU sensor, CPU temperature is unavailable.
 - Drive temperatures work for internal NVMe and most SATA drives; USB drives
-  usually do not report one. GPU temperatures need a WDDM 2.4 or newer driver.
+  usually do not report one. GPU temperatures require WDDM 2.4+ telemetry
+  or a compatible NVIDIA, AMD or Intel driver. Intel telemetry requires a
+  64-bit process and the driver's `ControlLib.dll`. Sensor availability varies
+  by model and driver. Driver load can differ from the busiest-engine percentage
+  Windows reports.
 - CPU package power only appears where Windows has an energy meter for the processor.
-- GPU power is only shown for NVIDIA cards. Laptop GPUs usually report no fan, and
+- GPU power depends on driver support. On AMD processors with integrated
+  graphics, ASIC power can include the CPU. WinStats prefers graphics-only power
+  when available. Laptop GPUs usually report no fan, and
   some integrated GPUs report a fixed clock. Batteries that do not report a cycle
   count or power draw simply leave those rows out. While charging, the battery popup
   shows the power going into the battery, not the adapter's total output, which

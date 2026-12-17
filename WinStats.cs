@@ -25,6 +25,8 @@ using Windows.Devices.Bluetooth.GenericAttributeProfile;
 using Windows.Devices.Enumeration;
 using Windows.Storage.Streams;
 
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace WinStats
 {
     static class Native
@@ -83,6 +85,9 @@ namespace WinStats
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("kernel32.dll")] public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX m);
         [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
+        [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+        [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint Size, Time; }
+        [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
 
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v, int size);
@@ -173,11 +178,16 @@ namespace WinStats
         public static extern bool BluetoothFindNextDevice(IntPtr find, ref BLUETOOTH_DEVICE_INFO info);
         [DllImport("bthprops.cpl")] public static extern bool BluetoothFindDeviceClose(IntPtr find);
 
-        // NVIDIA's management library, installed with the NVIDIA driver; the only driver-free source of GPU power in watts.
+        // Optional NVIDIA driver telemetry.
         [DllImport("nvml.dll")] public static extern int nvmlInit_v2();
+        [DllImport("nvml.dll")] public static extern int nvmlShutdown();
+        [DllImport("nvml.dll")] public static extern int nvmlDeviceGetHandleByPciBusId_v2(string bus, out IntPtr device);
         [DllImport("nvml.dll")] public static extern int nvmlDeviceGetCount_v2(out uint count);
         [DllImport("nvml.dll")] public static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr device);
-        [DllImport("nvml.dll", CharSet = CharSet.Ansi)] public static extern int nvmlDeviceGetName(IntPtr device, StringBuilder name, uint length);
+        [DllImport("nvml.dll")] public static extern int nvmlDeviceGetTemperature(IntPtr device, int sensor, out uint degrees);
+        [DllImport("nvml.dll")] public static extern int nvmlDeviceGetClockInfo(IntPtr device, int type, out uint mhz);
+        [StructLayout(LayoutKind.Sequential)] public struct NvUtilization { public uint Gpu, Memory; }
+        [DllImport("nvml.dll")] public static extern int nvmlDeviceGetUtilizationRates(IntPtr device, out NvUtilization rates);
         [DllImport("nvml.dll")] public static extern int nvmlDeviceGetPowerUsage(IntPtr device, out uint milliwatts);
         [DllImport("nvml.dll")] public static extern int nvmlDeviceGetEnforcedPowerLimit(IntPtr device, out uint milliwatts);
         [DllImport("nvml.dll")] public static extern int nvmlDeviceGetFanSpeed(IntPtr device, out uint percent);
@@ -239,6 +249,14 @@ namespace WinStats
         public static float Clamp01(float v) { return float.IsNaN(v) ? 0 : Math.Max(0, Math.Min(1, v)); }
 
         public static string Celsius(float c) { return c.ToString("0") + " °C"; }
+
+        // Reject uninitialized sensors and driver sentinels, including NaN and 255 °C.
+        public static float Temperature(float c) { return c > 0 && c <= 150 ? c : 0; }
+
+        public static string Pci(int bus, int device, int function)
+        {
+            return bus.ToString("X2") + ":" + device.ToString("X2") + "." + function.ToString("X");
+        }
 
         public static string Mhz(double mhz) { return mhz >= 1000 ? (mhz / 1000).ToString("0.00") + " GHz" : mhz.ToString("0") + " MHz"; }
     }
@@ -414,6 +432,7 @@ namespace WinStats
         public static bool PercentSign;     // draw IconUnit as a small superscript next to the value
         public float[] Bars;                // optional row of small bars in the popup (CPU cores)
         public bool WantsProcesses;
+        public bool Busy;                   // fast adaptive sampling, independent of the icon's selected reading
         public NotifyIcon Tray;
         public IntPtr HIcon;
 
@@ -762,13 +781,115 @@ namespace WinStats
         }
     }
 
+    // Read-only AMD Display Library telemetry. One physical adapter can have several display entries.
+    // The CPU and GPU modules share a PMLog sample on APUs. Both run under App.Sync.
+    class AmdSensors
+    {
+        delegate IntPtr Allocate(int size);
+        static readonly Allocate alloc = n => Marshal.AllocHGlobal(n);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Main_Control_Create(Allocate allocate, int connected, out IntPtr context);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Main_Control_Destroy(IntPtr context);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Adapter_NumberOfAdapters_Get(IntPtr context, out int count);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Adapter_AdapterInfo_Get(IntPtr context, [Out] byte[] info, int bytes);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_New_QueryPMLogData_Get(IntPtr context, int index, [In, Out] int[] data);
+        [DllImport("atiadlxx.dll")] static extern int ADL2_Overdrive5_Temperature_Get(IntPtr context, int index, int controller, [In, Out] int[] temperature);
+
+        static IntPtr context;
+        static readonly Dictionary<string, AmdSensors> devices = new Dictionary<string, AmdSensors>();
+        int index;
+        // ADLPMLogDataOutput: byte size, then 256 pairs of (supported, value).
+        int[] data = new int[1 + 256 * 2];
+        long sampled = -1000;
+        bool noPmLog;
+
+        public static void Close()
+        {
+            devices.Clear();
+            if (context != IntPtr.Zero)
+            {
+                try { ADL2_Main_Control_Destroy(context); } catch { }
+                context = IntPtr.Zero;
+            }
+        }
+
+        public static void Open()
+        {
+            try
+            {
+                int count;
+                if (ADL2_Main_Control_Create(alloc, 1, out context) != 0 ||
+                    ADL2_Adapter_NumberOfAdapters_Get(context, out count) != 0 || count < 1 || count > 256) return;
+                // Windows AdapterInfo layout (six 256-byte strings and nine ints).
+                const int stride = 1572;
+                byte[] info = new byte[count * stride];
+                if (ADL2_Adapter_AdapterInfo_Get(context, info, info.Length) != 0) return;
+                for (int i = 0; i < info.Length; i += stride)
+                {
+                    if (BitConverter.ToInt32(info, i + 276) != 1002) continue;  // ADL reports decimal 1002
+                    string pci = U.Pci(BitConverter.ToInt32(info, i + 264), BitConverter.ToInt32(info, i + 268), BitConverter.ToInt32(info, i + 272));
+                    if (!devices.ContainsKey(pci)) devices[pci] = new AmdSensors { index = BitConverter.ToInt32(info, i + 4) };
+                }
+            }
+            catch { Close(); }   // driver not installed or incompatible ADL version
+        }
+
+        public static AmdSensors Find(string pci)
+        {
+            AmdSensors s;
+            return pci != null && devices.TryGetValue(pci, out s) ? s : null;
+        }
+
+        public int Read(int sensor)
+        {
+            if (noPmLog) return -1;
+            if ((long)Native.GetTickCount64() - sampled >= 250)
+            {
+                Array.Clear(data, 0, data.Length);
+                data[0] = data.Length * 4;
+                try
+                {
+                    if (ADL2_New_QueryPMLogData_Get(context, index, data) != 0) data[0] = 0;
+                }
+                catch { noPmLog = true; return -1; }
+                sampled = (long)Native.GetTickCount64();
+            }
+            return data[0] != 0 && data[1 + 2 * sensor] == 1 ? data[2 + 2 * sensor] : -1;
+        }
+
+        public static float CpuTemperature()
+        {
+            float t = 0;
+            // Avoid polling a discrete GPU just for CPU monitoring when the GPU module is disabled.
+            foreach (AmdSensors s in devices.Values)
+                if (s.sampled < 0 || s.data[1 + 2 * 32] == 1 || (long)Native.GetTickCount64() - s.sampled > 60000)
+                    t = Math.Max(t, U.Temperature(s.Read(32))); // PMLOG_TEMPERATURE_CPU
+            return t;
+        }
+
+        public float GpuTemperature()
+        {
+            float t = U.Temperature(Read(8));    // edge
+            if (t <= 0) t = U.Temperature(Read(28)); // graphics
+            if (t > 0) return t;
+            // Older Radeon drivers predate PMLog. ADLTemperature holds size and millidegrees.
+            int[] legacy = { 8, 0 };
+            try { if (ADL2_Overdrive5_Temperature_Get(context, index, 0, legacy) == 0) return U.Temperature(legacy[1] / 1000f); } catch { }
+            return 0;
+        }
+    }
+
     class CpuModule : Module
     {
         PowerInfo power;
         DateTime powerRead = DateTime.MinValue;
         PerformanceCounter total;
         PerformanceCounter[] cores;
-        PerformanceCounter[] temps = new PerformanceCounter[0];
+        PerformanceCounterCategory zones = new PerformanceCounterCategory("Thermal Zone Information");
+        long lastIdle, lastTotal;
+        volatile bool querying;
+        long wmiAt = -60000;
+        float wmiTemp;
+        string tempSource;
         float temp = -1;
         int loadPct;
         PerformanceCounter perf, baseFreq;   // clock speed = base frequency x "% Processor Performance", as in Task Manager
@@ -779,6 +900,7 @@ namespace WinStats
         public CpuModule()
         {
             Name = "CPU"; Label = "CPU"; Color = Color.FromArgb(76, 154, 255); WantsProcesses = true;
+            Readings = new[] { "Load", "Temperature" };
             try
             {
                 // "% Processor Time": the share of time the cores were busy, which Task Manager shows since the
@@ -793,25 +915,27 @@ namespace WinStats
             }
             catch
             {
-                total = new PerformanceCounter("Processor", "% Processor Time", "_Total");
-                cores = Enumerable.Range(0, Environment.ProcessorCount)
-                    .Select(i => new PerformanceCounter("Processor", "% Processor Time", i.ToString())).ToArray();
+                try
+                {
+                    total = new PerformanceCounter("Processor", "% Processor Time", "_Total");
+                    total.NextValue();
+                    cores = Enumerable.Range(0, Environment.ProcessorCount)
+                        .Select(i => new PerformanceCounter("Processor", "% Processor Time", i.ToString())).ToArray();
+                }
+                catch { total = null; cores = new PerformanceCounter[0]; }
             }
-            Bars = new float[cores.Length];
+            if (cores.Length > 0) Bars = new float[cores.Length];
             try
             {
-                PerformanceCounterCategory tz = new PerformanceCounterCategory("Thermal Zone Information");
-                temps = tz.GetInstanceNames().Select(x => new PerformanceCounter("Thermal Zone Information", "Temperature", x)).ToArray();
+                baseFreq = new PerformanceCounter("Processor Information", "Processor Frequency", "_Total");
             }
             catch { }
-            if (temps.Length > 0) Readings = new[] { "Load", "Temperature" };
             try
             {
                 perf = new PerformanceCounter("Processor Information", "% Processor Performance", "_Total");
-                baseFreq = new PerformanceCounter("Processor Information", "Processor Frequency", "_Total");
                 perf.NextValue();
             }
-            catch { perf = baseFreq = null; }
+            catch { perf = null; }
             try
             {
                 PerformanceCounterCategory em = new PerformanceCounterCategory("Energy Meter");
@@ -822,24 +946,92 @@ namespace WinStats
             catch { packages = new PerformanceCounter[0]; }
         }
 
+        float Load()
+        {
+            if (total != null)
+                try { return U.Clamp01(total.NextValue() / 100f); } catch { }
+            // Some Windows installations lack both sets of processor counters.
+            long idle, kernel, user;
+            if (!Native.GetSystemTimes(out idle, out kernel, out user)) return 0;
+            long elapsed = kernel + user - lastTotal; // kernel includes idle time
+            float busy = lastTotal == 0 || elapsed <= 0 ? 0 : 1 - (idle - lastIdle) / (float)elapsed;
+            lastIdle = idle;
+            lastTotal = kernel + user;
+            return U.Clamp01(busy);
+        }
+
+        // WMI can be slow or access denied. Keep it off the tray and sampling threads,
+        // allow only one query at a time and expire even the last successful sample.
+        float WmiTemperature()
+        {
+            if (querying) return 0;
+            long now = (long)Native.GetTickCount64();
+            long age = now - wmiAt;
+            float previous = wmiTemp;
+            if (age >= (previous > 0 ? 5000 : 60000))
+            {
+                querying = true;
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    float hottest = 0;
+                    try
+                    {
+                        using (ManagementObjectSearcher q = new ManagementObjectSearcher(@"root\WMI",
+                            "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature WHERE Active = TRUE"))
+                        using (ManagementObjectCollection results = q.Get())
+                            foreach (ManagementObject zone in results)
+                                using (zone) hottest = Math.Max(hottest, U.Temperature(Convert.ToSingle(zone["CurrentTemperature"]) / 10 - 273.15f));
+                    }
+                    catch { }
+                    wmiTemp = hottest;
+                    wmiAt = now;
+                    querying = false;
+                });
+            }
+            return age < 10000 ? previous : 0;
+        }
+
+        void ReadTemperature()
+        {
+            float acpi = 0, precise = 0;
+            try
+            {
+                // Re-enumerate with the sample so late and changing zones are included.
+                InstanceDataCollectionCollection data = zones.ReadCategory();
+                if (data.Contains("Temperature"))
+                    foreach (InstanceData z in data["Temperature"].Values)
+                        acpi = Math.Max(acpi, U.Temperature(z.RawValue - 273.15f));
+                if (data.Contains("High Precision Temperature"))
+                    foreach (InstanceData z in data["High Precision Temperature"].Values)
+                        precise = Math.Max(precise, U.Temperature(z.RawValue / 10f - 273.15f));
+            }
+            catch { }
+            // Keep cooler control on its original live ACPI counter, never a cached or driver sample.
+            if (acpi > 0) { Oasis.Temp = acpi; Oasis.TempAt = DateTime.UtcNow; }
+            temp = AmdSensors.CpuTemperature();
+            tempSource = "AMD";
+            if (temp > 0) return;
+            // Some firmware only supplies the precise counter for a subset of zones.
+            temp = precise > 0 && precise >= acpi - 1 ? precise : acpi;
+            tempSource = "ACPI";
+            if (temp > 0) return;
+            temp = WmiTemperature();
+            tempSource = "ACPI/WMI";
+        }
+
         public override void Update(double dt)
         {
-            Value = U.Clamp01(total.NextValue() / 100f);
+            Value = Load();
             loadPct = (int)Math.Round(Value * 100);
             for (int i = 0; i < cores.Length; i++)
             {
                 try { Bars[i] = U.Clamp01(cores[i].NextValue() / 100f); } catch { Bars[i] = 0; }
             }
-            temp = -1;
-            foreach (PerformanceCounter t in temps)
-            {
-                try { temp = Math.Max(temp, t.NextValue() - 273.15f); } catch { }
-            }
-            if (perf != null)
-            {
-                try { baseMhz = baseFreq.NextValue(); mhz = baseMhz * perf.NextValue() / 100f; } catch { mhz = 0; }
-            }
-            if (temp > 0) { Oasis.Temp = temp; Oasis.TempAt = DateTime.UtcNow; }
+            ReadTemperature();
+            Busy = loadPct >= 30 || temp >= 80;
+            mhz = baseMhz = 0;
+            if (baseFreq != null) try { baseMhz = baseFreq.NextValue(); } catch { }
+            if (perf != null) try { mhz = baseMhz * perf.NextValue() / 100f; } catch { }
             watts = 0;
             foreach (PerformanceCounter p in packages)
             {
@@ -874,9 +1066,11 @@ namespace WinStats
         {
             rows.Add(new[] { "Usage", loadPct + "%" });
             if (mhz > 0) rows.Add(new[] { "Speed", U.Mhz(mhz) + (baseMhz > 0 ? " (base " + U.Mhz(baseMhz) + ")" : "") });
+            else if (baseMhz > 0) rows.Add(new[] { "Base speed", U.Mhz(baseMhz) });
             rows.Add(new[] { "Logical cores", Environment.ProcessorCount.ToString() });
             if (watts > 0) rows.Add(new[] { "Package power", watts.ToString("0.0") + " W" });
-            if (temp > 0) rows.Add(new[] { "Temperature (ACPI)", U.Celsius(temp) });
+            if (temp > 0) rows.Add(new[] { "Temperature (" + tempSource + ")", U.Celsius(temp) });
+            else rows.Add(new[] { "Temperature", "n/a" });
             rows.Add(new[] { "Uptime", U.Duration(Native.GetTickCount64() / 1000.0) });
             Oasis cooler = App.Cooler;
             if (cooler != null && cooler.Mode > 0)
@@ -1000,11 +1194,15 @@ namespace WinStats
         Dictionary<string, CounterSample> prev = new Dictionary<string, CounterSample>();
         SortedDictionary<string, float> util = new SortedDictionary<string, float>();
         SortedDictionary<string, long> used = new SortedDictionary<string, long>();
-        SortedDictionary<string, float> temps = new SortedDictionary<string, float>();
+        Dictionary<string, long> shared = new Dictionary<string, long>();
         Dictionary<string, Perf> perf = new Dictionary<string, Perf>();
         class Adapter
         {
             public string Luid, Name;
+            public uint Vendor;
+            public string Pci;
+            public IntPtr Nvidia;
+            public IntelSensors Intel;
             public long Vram;
             public bool Software;   // Microsoft Basic Render Driver: not a real GPU
         }
@@ -1027,47 +1225,228 @@ namespace WinStats
         public GpuModule()
         {
             Name = "GPU"; Label = "GPU"; Color = Color.FromArgb(176, 124, 255);
-            try
-            {
-                if (PerformanceCounterCategory.Exists("GPU Engine")) eng = new PerformanceCounterCategory("GPU Engine");
-                if (PerformanceCounterCategory.Exists("GPU Adapter Memory")) mem = new PerformanceCounterCategory("GPU Adapter Memory");
-            }
-            catch { }
+            Readings = new[] { "Load", "Temperature" };
+            try { if (PerformanceCounterCategory.Exists("GPU Engine")) eng = new PerformanceCounterCategory("GPU Engine"); } catch { }
+            try { if (PerformanceCounterCategory.Exists("GPU Adapter Memory")) mem = new PerformanceCounterCategory("GPU Adapter Memory"); } catch { }
             ReadAdapters();
-            Hybrid = adapters.Count(a => !a.Software) > 1;
-            if (adapters.Any(a => !a.Software && Query(a.Luid).Temp > 0)) Readings = new[] { "Load", "Temperature" };
-            try
-            {
-                if (Native.nvmlInit_v2() == 0)
-                {
-                    uint n;
-                    if (Native.nvmlDeviceGetCount_v2(out n) == 0)
-                        for (uint i = 0; i < n; i++)
-                        {
-                            IntPtr d;
-                            StringBuilder sb = new StringBuilder(96);
-                            if (Native.nvmlDeviceGetHandleByIndex_v2(i, out d) == 0 && Native.nvmlDeviceGetName(d, sb, 96) == 0)
-                                nvidia[sb.ToString().Trim()] = d;
-                        }
-                }
-            }
-            catch { }   // no NVIDIA driver: nvml.dll is missing
         }
 
-        public override bool Available { get { return eng != null; } }
+        public override bool Available { get { return eng != null || adapters.Any(a => !a.Software); } }
+        bool nvml;
+        IntPtr intelApi;
+
+        public void CloseDrivers()
+        {
+            AmdSensors.Close();
+            if (intelApi != IntPtr.Zero)
+            {
+                foreach (Adapter a in adapters) a.Intel = null;
+                IntelSensors.Close(intelApi);
+            }
+            intelApi = IntPtr.Zero;
+            if (nvml) try { Native.nvmlShutdown(); } catch { }
+            nvml = false;
+        }
 
         class Perf
         {
-            public float Temp;               // °C
+            public float Temp, Hotspot, MemoryTemp; // °C
+            public string Source = "WDDM";
+            public int Load = -1;
             public double Clock, MemClock;   // MHz
             public int FanRpm;
-            public float Watts, WattsLimit;  // NVIDIA only
-            public int FanPercent = -1;      // NVIDIA only
+            public float Watts, WattsLimit;
+            public int FanPercent = -1;
+            public string PowerLabel = "Power";
         }
-        Dictionary<string, IntPtr> nvidia = new Dictionary<string, IntPtr>();   // NVML device by adapter name
+
+        // Intel Graphics Control Library (IGCL). Only the x64 driver exposes telemetry.
+        // Match by Windows LUID rather than assuming Intel and DXGI enumerate in the same order.
+        class IntelSensors
+        {
+            const string Library = "ControlLib.dll";
+            [StructLayout(LayoutKind.Explicit, Size = 36)]
+            struct Init
+            {
+                [FieldOffset(0)] public int Size;
+                [FieldOffset(8)] public int AppVersion;
+                [FieldOffset(12)] public int Flags;
+            }
+            [StructLayout(LayoutKind.Explicit, Size = 320)]
+            struct Properties
+            {
+                [FieldOffset(0)] public int Size;
+                [FieldOffset(8)] public IntPtr Id;
+                [FieldOffset(16)] public int IdSize;
+                [FieldOffset(20)] public int Type;
+                [FieldOffset(64)] public int Vendor;
+            }
+            [StructLayout(LayoutKind.Explicit, Size = 24)]
+            struct SensorInfo
+            {
+                [FieldOffset(0)] public int Size;
+                [FieldOffset(8)] public int Type;
+            }
+            [DllImport(Library)] static extern int ctlInit(ref Init args, out IntPtr api);
+            [DllImport(Library)] static extern int ctlClose(IntPtr api);
+            [DllImport(Library)] static extern int ctlEnumerateDevices(IntPtr api, ref uint count, [Out] IntPtr[] devices);
+            [DllImport(Library)] static extern int ctlGetDeviceProperties(IntPtr device, ref Properties props);
+            [DllImport(Library)] static extern int ctlEnumTemperatureSensors(IntPtr device, ref uint count, [Out] IntPtr[] sensors);
+            [DllImport(Library)] static extern int ctlTemperatureGetProperties(IntPtr sensor, ref SensorInfo info);
+            [DllImport(Library)] static extern int ctlTemperatureGetState(IntPtr sensor, out double degrees);
+            [DllImport(Library)] static extern int ctlPowerTelemetryGetV2(IntPtr device, [In, Out] byte[] sample);
+            [DllImport(Library)] static extern int ctlPowerTelemetryGet(IntPtr device, [In, Out] byte[] sample);
+
+            IntPtr device, gpuSensor, globalSensor;
+            readonly byte[] data = new byte[1024];
+            bool legacy, noTelemetry;
+            double lastTime = -1, lastEnergy = -1, lastActive = -1;
+
+            public static IntPtr Open(List<Adapter> adapters)
+            {
+                if (IntPtr.Size != 8) return IntPtr.Zero;
+                IntPtr api = IntPtr.Zero, id = IntPtr.Zero;
+                try
+                {
+                    Init init = new Init { Size = 36, AppVersion = 1 << 16, Flags = 1 }; // enable Level Zero telemetry
+                    if (ctlInit(ref init, out api) != 0) return IntPtr.Zero;
+                    uint count = 0;
+                    if (ctlEnumerateDevices(api, ref count, null) != 0 || count == 0 || count > 64) return api;
+                    IntPtr[] devices = new IntPtr[count];
+                    if (ctlEnumerateDevices(api, ref count, devices) != 0) return api;
+                    id = Marshal.AllocHGlobal(8);
+                    foreach (IntPtr d in devices)
+                    {
+                        if (d == IntPtr.Zero) continue;
+                        Marshal.WriteInt64(id, 0);
+                        Properties props = new Properties { Size = 320, Id = id, IdSize = 8 };
+                        if (ctlGetDeviceProperties(d, ref props) != 0 || props.Type != 1 || props.Vendor != 0x8086) continue;
+                        string luid = AdapterId((uint)Marshal.ReadInt32(id), Marshal.ReadInt32(id, 4));
+                        Adapter a = adapters.FirstOrDefault(x => x.Vendor == 0x8086 && x.Luid == luid);
+                        if (a == null) continue;
+                        a.Intel = new IntelSensors { device = d };
+                        a.Intel.FindSensors();
+                    }
+                }
+                catch { }   // optional driver, missing or incomplete exports
+                finally { if (id != IntPtr.Zero) Marshal.FreeHGlobal(id); }
+                return api;
+            }
+
+            public static void Close(IntPtr api) { try { ctlClose(api); } catch { } }
+
+            void FindSensors()
+            {
+                try
+                {
+                    uint count = 0;
+                    if (ctlEnumTemperatureSensors(device, ref count, null) != 0 || count == 0 || count > 64) return;
+                    IntPtr[] sensors = new IntPtr[count];
+                    if (ctlEnumTemperatureSensors(device, ref count, sensors) != 0) return;
+                    foreach (IntPtr s in sensors)
+                    {
+                        SensorInfo info = new SensorInfo { Size = 24 };
+                        if (s == IntPtr.Zero || ctlTemperatureGetProperties(s, ref info) != 0) continue;
+                        if (info.Type == 1) gpuSensor = s;
+                        if (info.Type == 0) globalSensor = s; // device maximum, never a memory-only or minimum sensor
+                    }
+                }
+                catch { }
+            }
+
+            static float Temperature(IntPtr sensor)
+            {
+                if (sensor == IntPtr.Zero) return 0;
+                double degrees;
+                try { if (ctlTemperatureGetState(sensor, out degrees) == 0) return U.Temperature((float)degrees); } catch { }
+                return 0;
+            }
+
+            // ctl_oc_telemetry_item_t: supported, units, data type, then the 8-byte value union.
+            // Ignore unsupported fields and unexpected units rather than displaying zeroes.
+            double Item(int offset, int units)
+            {
+                if (data[offset] == 0 || BitConverter.ToInt32(data, offset + 4) != units) return -1;
+                int i = offset + 16;
+                double value;
+                switch (BitConverter.ToInt32(data, offset + 8))
+                {
+                    case 4: value = BitConverter.ToInt32(data, i); break;
+                    case 5: value = BitConverter.ToUInt32(data, i); break;
+                    case 6: value = BitConverter.ToInt64(data, i); break;
+                    case 7: value = BitConverter.ToUInt64(data, i); break;
+                    case 8: value = BitConverter.ToSingle(data, i); break;
+                    case 9: value = BitConverter.ToDouble(data, i); break;
+                    default: return -1;
+                }
+                return value >= 0 && !double.IsInfinity(value) ? value : -1;
+            }
+
+            bool Sample()
+            {
+                if (noTelemetry) return false;
+                // IGCL's two telemetry layouts share the same prefix through VRAM temperature.
+                Array.Clear(data, 0, data.Length);
+                if (!legacy)
+                {
+                    data[0] = 0xf8; data[1] = 3; data[4] = 1; // sizeof(ctl_power_telemetry_v2_t) = 1016
+                    try
+                    {
+                        int result = ctlPowerTelemetryGetV2(device, data);
+                        if (result == 0) return true;
+                        // Only switch permanently for unsupported versions/features. A GPU in D3 can recover.
+                        if (result != 0x40000009 && result != 0x4000000a && result != 0x40000015 &&
+                            result != 0x4000000f && result != 0x40000010) return false;
+                    }
+                    catch (EntryPointNotFoundException) { }
+                    legacy = true;
+                    Array.Clear(data, 0, data.Length);
+                }
+                data[1] = 4; // sizeof(ctl_power_telemetry_t) = 1024, version 0
+                try { return ctlPowerTelemetryGet(device, data) == 0; }
+                catch (EntryPointNotFoundException) { noTelemetry = true; return false; }
+            }
+
+            void Apply(Perf p)
+            {
+                if (p.Temp <= 0) p.Temp = U.Temperature((float)Item(104, 5));
+                p.MemoryTemp = U.Temperature((float)Item(352, 5));
+                double clock = Item(80, 0), memory = Item(256, 0);
+                if (p.Clock <= 0 && clock > 0 && clock < 20000) p.Clock = clock;
+                if (p.MemClock <= 0 && memory > 0 && memory < 50000) p.MemClock = memory;
+                double fan = Item(legacy ? 688 : 680, 9);
+                if (p.FanRpm <= 0 && fan > 0 && fan < 50000) p.FanRpm = (int)fan;
+
+                // Seconds and joules are cumulative. Rebase on reset, missing values or resume.
+                double time = Item(8, 7), energy = Item(32, 6), active = Item(128, 7);
+                double dt = time - lastTime;
+                if (lastTime >= 0 && dt > 0 && dt < 30)
+                {
+                    double watts = (energy - lastEnergy) / dt;
+                    if (lastEnergy >= 0 && watts > 0 && watts < 2000) p.Watts = (float)watts;
+                    double load = (active - lastActive) / dt;
+                    if (lastActive >= 0 && load >= 0 && load <= 1.01) p.Load = (int)Math.Round(100 * Math.Min(1, load));
+                }
+                lastTime = time; lastEnergy = energy; lastActive = active;
+            }
+
+            public void Read(Perf p)
+            {
+                bool needTemp = p.Temp <= 0;
+                if (Sample()) Apply(p);
+                if (p.Temp <= 0) p.Temp = Temperature(gpuSensor);
+                if (p.Temp <= 0) p.Temp = Temperature(globalSensor);
+                if (needTemp && p.Temp > 0) p.Source = "IGCL";
+            }
+        }
+
+        static string AdapterId(uint low, int high)
+        {
+            return "0X" + high.ToString("X8") + "_0X" + low.ToString("X8");
+        }
 
         // What the graphics kernel reports for an adapter (WDDM 2.4+, the values Task Manager uses); zeros where unknown.
-        static Perf Query(string luid)
+        static Perf Query(string luid, Adapter adapter)
         {
             Perf p = new Perf();
             try
@@ -1080,15 +1459,23 @@ namespace WinStats
                 IntPtr buf = Marshal.AllocHGlobal(64);
                 try
                 {
-                    for (int i = 0; i < 64; i += 4) Marshal.WriteInt32(buf, i, 0);
                     Native.D3DKMT_QUERYADAPTERINFO q = new Native.D3DKMT_QUERYADAPTERINFO();
-                    q.hAdapter = open.hAdapter; q.Type = 62; q.pData = buf; q.Size = 64;
+                    q.hAdapter = open.hAdapter; q.pData = buf;
+                    if (adapter != null && adapter.Pci == null)
+                    {
+                        // D3DKMT_ADAPTERADDRESS. Names and enumeration order need not match across APIs.
+                        q.Type = 6; q.Size = 12;
+                        if (Native.D3DKMTQueryAdapterInfo(ref q) == 0)
+                            adapter.Pci = U.Pci(Marshal.ReadInt32(buf), Marshal.ReadInt32(buf, 4), Marshal.ReadInt32(buf, 8));
+                    }
+                    for (int i = 0; i < 64; i += 4) Marshal.WriteInt32(buf, i, 0);
+                    q.Type = 62; q.Size = 64;
                     // D3DKMT_ADAPTER_PERFDATA: MemoryFrequency (Hz) at 8, FanRPM at 48, Temperature (tenths of a degree) at 56.
                     if (Native.D3DKMTQueryAdapterInfo(ref q) == 0)
                     {
                         p.MemClock = Marshal.ReadInt64(buf, 8) / 1e6;
                         p.FanRpm = Marshal.ReadInt32(buf, 48);
-                        p.Temp = Marshal.ReadInt32(buf, 56) / 10f;
+                        p.Temp = U.Temperature(Marshal.ReadInt32(buf, 56) / 10f);
                     }
                     // D3DKMT_NODE_PERFDATA per engine: Frequency (Hz) at 8; the fastest engine is the GPU clock.
                     q.Type = 61; q.Size = 56;
@@ -1112,18 +1499,70 @@ namespace WinStats
             return p;
         }
 
-        void AddNvidia(Adapter a, Perf p)
+        void AddNvidia(Adapter a, Perf p, bool needLoad)
         {
-            IntPtr d;
-            if (a == null || !nvidia.TryGetValue(a.Name, out d)) return;
-            uint mw, limit, fan;
-            try
+            if (!nvml) return;
+            IntPtr d = a.Nvidia;
+            if (d == IntPtr.Zero)
             {
-                if (Native.nvmlDeviceGetPowerUsage(d, out mw) == 0) p.Watts = mw / 1000f;
-                if (Native.nvmlDeviceGetEnforcedPowerLimit(d, out limit) == 0) p.WattsLimit = limit / 1000f;
-                if (Native.nvmlDeviceGetFanSpeed(d, out fan) == 0) p.FanPercent = (int)fan;
+                if (a.Pci != null) try { if (Native.nvmlDeviceGetHandleByPciBusId_v2(a.Pci, out d) != 0) d = IntPtr.Zero; } catch { }
+                if (d == IntPtr.Zero)
+                {
+                    // Index matching is safe only when both sides see a single NVIDIA GPU.
+                    uint n;
+                    try
+                    {
+                        if (adapters.Count(x => x.Vendor == 0x10de) != 1 || Native.nvmlDeviceGetCount_v2(out n) != 0 ||
+                            n != 1 || Native.nvmlDeviceGetHandleByIndex_v2(0, out d) != 0) return;
+                    }
+                    catch { return; }
+                }
+                a.Nvidia = d;
             }
-            catch { }
+            uint v;
+            if (p.Temp <= 0)
+            {
+                try
+                {
+                    if (Native.nvmlDeviceGetTemperature(d, 0, out v) == 0)
+                    {
+                        p.Temp = U.Temperature(v);
+                        p.Source = "NVML";
+                    }
+                }
+                catch { }
+            }
+            if (p.Clock <= 0) try { if (Native.nvmlDeviceGetClockInfo(d, 0, out v) == 0) p.Clock = v; } catch { }
+            if (p.MemClock <= 0) try { if (Native.nvmlDeviceGetClockInfo(d, 2, out v) == 0) p.MemClock = v; } catch { }
+            if (needLoad)
+            {
+                Native.NvUtilization rates;
+                try { if (Native.nvmlDeviceGetUtilizationRates(d, out rates) == 0 && rates.Gpu <= 100) p.Load = (int)rates.Gpu; } catch { }
+            }
+            try { if (Native.nvmlDeviceGetPowerUsage(d, out v) == 0) p.Watts = v / 1000f; } catch { }
+            try { if (Native.nvmlDeviceGetEnforcedPowerLimit(d, out v) == 0) p.WattsLimit = v / 1000f; } catch { }
+            try { if (Native.nvmlDeviceGetFanSpeed(d, out v) == 0) p.FanPercent = (int)v; } catch { }
+        }
+
+        static void AddAmd(Adapter a, Perf p)
+        {
+            AmdSensors s = AmdSensors.Find(a.Pci);
+            if (s == null) return;
+            if (p.Temp <= 0)
+            {
+                p.Temp = s.GpuTemperature();
+                p.Source = "ADL";
+            }
+            p.Hotspot = U.Temperature(s.Read(27));
+            if (p.Clock <= 0) p.Clock = s.Read(1);
+            if (p.MemClock <= 0) p.MemClock = s.Read(2);
+            if (p.FanRpm <= 0) p.FanRpm = s.Read(14);
+            p.FanPercent = s.Read(15);
+            p.Load = s.Read(19);
+            // ASIC power on APUs can include the CPU. Prefer graphics-only watts.
+            p.Watts = s.Read(30);
+            p.PowerLabel = "Graphics power";
+            if (p.Watts < 0) { p.Watts = s.Read(23); p.PowerLabel = "ASIC power"; }
         }
 
         void ReadAdapters()
@@ -1143,8 +1582,9 @@ namespace WinStats
                         if (a.GetDesc(out d) >= 0)
                         {
                             Adapter ad = new Adapter();
-                            ad.Luid = ("0x" + d.LuidHigh.ToString("X8") + "_0x" + d.LuidLow.ToString("X8")).ToUpperInvariant();
+                            ad.Luid = AdapterId(d.LuidLow, d.LuidHigh);
                             ad.Name = (d.Description ?? "").Trim();
+                            ad.Vendor = d.VendorId;
                             ad.Vram = (long)d.DedicatedVideoMemory.ToUInt64();
                             ad.Software = d.VendorId == 0x1414 && d.DeviceId == 0x8c;
                             int same = list.Count(x => x.Name == ad.Name || x.Name.StartsWith(ad.Name + " #"));
@@ -1156,9 +1596,16 @@ namespace WinStats
                     Marshal.ReleaseComObject(factory);
                 }
             }
-            catch { }
-            adapters = list;
+            catch { adaptersRead = DateTime.UtcNow; return; }
             adaptersRead = DateTime.UtcNow;
+            if (list.Count == 0 || adapters.Select(x => x.Luid).SequenceEqual(list.Select(x => x.Luid))) return;
+            CloseDrivers();
+            adapters = list;
+            Hybrid = adapters.Count(a => !a.Software) > 1;
+            if (adapters.Any(a => a.Vendor == 0x1002)) AmdSensors.Open();
+            if (adapters.Any(a => a.Vendor == 0x8086)) intelApi = IntelSensors.Open(adapters);
+            if (adapters.Any(a => a.Vendor == 0x10de))
+                try { nvml = Native.nvmlInit_v2() == 0; } catch { }
         }
 
         Adapter Find(string luid) { return adapters.FirstOrDefault(a => a.Luid == luid); }
@@ -1183,8 +1630,9 @@ namespace WinStats
             SortedDictionary<string, float> u = new SortedDictionary<string, float>();
             SortedDictionary<string, long> m = new SortedDictionary<string, long>();
 
-            InstanceDataCollectionCollection data = eng.ReadCategory();
-            if (data.Contains("Utilization Percentage"))
+            InstanceDataCollectionCollection data = null;
+            if (eng != null) try { data = eng.ReadCategory(); } catch { }
+            if (data != null && data.Contains("Utilization Percentage"))
             {
                 foreach (InstanceData d in data["Utilization Percentage"].Values)
                 {
@@ -1194,7 +1642,8 @@ namespace WinStats
                     if (!u.ContainsKey(luid)) u[luid] = 0;
                     CounterSample p;
                     if (!prev.TryGetValue(inst, out p)) continue;
-                    float v = CounterSample.Calculate(p, d.Sample);
+                    float v;
+                    try { v = CounterSample.Calculate(p, d.Sample); } catch { continue; }
                     if (float.IsNaN(v) || float.IsInfinity(v)) continue;
                     int e = inst.IndexOf("_eng_");
                     string key = luid + "|" + (e < 0 ? "" : inst.Substring(e));
@@ -1209,6 +1658,7 @@ namespace WinStats
                 string luid = s.Key.Substring(0, s.Key.IndexOf('|'));
                 u[luid] = Math.Max(u[luid], Math.Min(100, s.Value));
             }
+            shared.Clear();
             if (mem != null)
             {
                 try
@@ -1216,38 +1666,41 @@ namespace WinStats
                     InstanceDataCollectionCollection md = mem.ReadCategory();
                     if (md.Contains("Dedicated Usage"))
                         foreach (InstanceData d in md["Dedicated Usage"].Values) m[Luid(d.InstanceName)] = d.RawValue;
+                    if (md.Contains("Shared Usage"))
+                        foreach (InstanceData d in md["Shared Usage"].Values) shared[Luid(d.InstanceName)] = d.RawValue;
                 }
                 catch { }
             }
-            // A LUID we have no name for means the adapters changed (driver restart, eGPU): read them again, but not constantly.
-            if (u.Keys.Any(k => Find(k) == null) && (DateTime.UtcNow - adaptersRead).TotalSeconds > 30) ReadAdapters();
+            // Recheck even without performance counters (driver restart, eGPU removal).
+            if ((DateTime.UtcNow - adaptersRead).TotalSeconds > 30) ReadAdapters();
 
-            SortedDictionary<string, float> t = new SortedDictionary<string, float>();
             Dictionary<string, Perf> pf = new Dictionary<string, Perf>();
-            foreach (string luid in u.Keys)
+            // An idle adapter may have no engine instances at all.
+            foreach (string luid in adapters.Select(a => a.Luid).Union(u.Keys).Union(m.Keys).Union(shared.Keys).ToArray())
             {
                 Adapter a = Find(luid);
                 if (a != null && a.Software) continue;
-                Perf p = Query(luid);
-                AddNvidia(a, p);
+                Perf p = Query(luid, a);
+                if (a != null && a.Vendor == 0x10de) AddNvidia(a, p, !u.ContainsKey(luid));
+                if (a != null && a.Vendor == 0x1002) AddAmd(a, p);
+                if (a != null && a.Intel != null) a.Intel.Read(p);
+                if (!u.ContainsKey(luid) && p.Load >= 0 && p.Load <= 100) u[luid] = p.Load;
                 pf[luid] = p;
-                if (p.Temp > 0) t[luid] = p.Temp;
             }
-            util = u; used = m; temps = t; perf = pf;
+            util = u; used = m; perf = pf;
 
             // A chosen GPU shows its own values; otherwise the icon shows the busiest load or the highest temperature.
             shown = Selected.Length == 0 ? null : adapters.FirstOrDefault(a => a.Name == Selected);
-            float load = 0, temp = 0;
-            if (shown != null) { u.TryGetValue(shown.Luid, out load); t.TryGetValue(shown.Luid, out temp); }
-            else
+            float load = -1, temp = 0;
+            Busy = false;
+            foreach (KeyValuePair<string, Perf> kv in pf)
             {
-                foreach (KeyValuePair<string, float> kv in u)
-                {
-                    Adapter a = Find(kv.Key);
-                    if (a != null && a.Software) continue;
-                    load = Math.Max(load, kv.Value);
-                }
-                if (t.Count > 0) temp = t.Values.Max();
+                float v;
+                bool measured = u.TryGetValue(kv.Key, out v);
+                if (v >= 30 || kv.Value.Temp >= 80 || kv.Value.Hotspot >= 90) Busy = true;
+                if (shown != null && kv.Key != shown.Luid) continue;
+                if (measured) load = Math.Max(load, v);
+                temp = Math.Max(temp, kv.Value.Temp);
             }
             if ((DateTime.UtcNow - prefsRead).TotalSeconds >= 10)
             {
@@ -1257,9 +1710,10 @@ namespace WinStats
                 everyday = GpuPrefs.EverydayOnHighPerformance();
             }
             int pct = (int)Math.Round(load);
-            Tooltip = "GPU " + pct + "%" + (temp > 0 ? ", " + U.Celsius(temp) : "") + (shown != null ? " - " + shown.Name : "")
+            Tooltip = "GPU " + (load >= 0 ? pct + "%" : "n/a") + (temp > 0 ? ", " + U.Celsius(temp) : "") + (shown != null ? " - " + shown.Name : "")
                 + (Hybrid && everyday.Count > 0 ? "\n☝ Graphics hint" : "");
             if (Reading == 1) { ShowTemperature(temp); return; }
+            if (load < 0) { Value = 0; IconText = "-"; IconUnit = ""; BigText = "n/a"; Push(0); return; }
             Value = load / 100f;
             IconText = pct.ToString(); IconUnit = "%"; BigText = pct + "%";
             Push(pct);
@@ -1278,24 +1732,26 @@ namespace WinStats
         {
             rows.Add(new[] { "Icon shows", shown != null ? shown.Name : (Reading == 1 ? "Hottest GPU" : "Busiest GPU") });
             int i = 0;
-            foreach (string luid in util.Keys.Union(used.Keys).Distinct().OrderBy(x => x))
+            foreach (string luid in perf.Keys.OrderBy(x => x))
             {
                 Adapter a = Find(luid);
                 if (a != null && a.Software) continue;
                 float u; long m;
-                util.TryGetValue(luid, out u);
                 rows.Add(new[] { a != null ? a.Name : "Adapter " + i, null });
-                rows.Add(new[] { "Load", u.ToString("0") + "%" });
-                Perf p;
-                if (!perf.TryGetValue(luid, out p)) p = new Perf();
+                rows.Add(new[] { "Load", util.TryGetValue(luid, out u) ? u.ToString("0") + "%" : "n/a" });
+                Perf p = perf[luid];
                 if (p.Clock > 0) rows.Add(new[] { "Clock", U.Mhz(p.Clock) });
                 if (p.MemClock > 0) rows.Add(new[] { "Memory clock", U.Mhz(p.MemClock) });
-                if (p.Temp > 0) rows.Add(new[] { "Temperature", U.Celsius(p.Temp) });
-                if (p.Watts > 0) rows.Add(new[] { "Power", p.Watts.ToString("0.0") + " W" + (p.WattsLimit > 0 ? " of " + p.WattsLimit.ToString("0") + " W" : "") });
+                if (p.Temp > 0) rows.Add(new[] { "Temperature (" + p.Source + ")", U.Celsius(p.Temp) });
+                else rows.Add(new[] { "Temperature", "n/a" });
+                if (p.Hotspot > 0) rows.Add(new[] { "Hotspot", U.Celsius(p.Hotspot) });
+                if (p.MemoryTemp > 0) rows.Add(new[] { "Memory temperature", U.Celsius(p.MemoryTemp) });
+                if (p.Watts > 0) rows.Add(new[] { p.PowerLabel, p.Watts.ToString("0.0") + " W" + (p.WattsLimit > 0 ? " of " + p.WattsLimit.ToString("0") + " W" : "") });
                 if (p.FanPercent >= 0) rows.Add(new[] { "Fan", p.FanPercent + "%" + (p.FanRpm > 0 ? " (" + p.FanRpm + " rpm)" : "") });
                 else if (p.FanRpm > 0) rows.Add(new[] { "Fan", p.FanRpm + " rpm" });
                 if (used.TryGetValue(luid, out m))
                     rows.Add(new[] { "Dedicated memory", a != null && a.Vram > 0 ? U.Bytes(m) + " of " + U.Bytes(a.Vram) : U.Bytes(m) });
+                if (shared.TryGetValue(luid, out m)) rows.Add(new[] { "Shared memory", U.Bytes(m) });
                 i++;
             }
             if (Hybrid)
@@ -1463,6 +1919,7 @@ namespace WinStats
                 if (n == sysDisk) sysTemp = c;
             }
             drivesTemps = t;
+            Busy = active >= 30;
 
             int pct = (int)Math.Round(Value * 100);
             Tooltip = "Disk " + sys + " " + pct + "% used" + (active >= 0 ? ", " + active.ToString("0") + "% active" : "")
@@ -1552,6 +2009,7 @@ namespace WinStats
             totalUp += dUp; totalDown += dDown;
             up = dt > 0 ? dUp / dt : 0;
             down = dt > 0 ? dDown / dt : 0;
+            Busy = up + down >= 1024 * 1024;
             BigText = U.Bytes(down) + "/s";
             Tooltip = "Network  ↓ " + U.Bytes(down) + "/s  ↑ " + U.Bytes(up) + "/s";
             Push((float)(down + up));
@@ -2910,7 +3368,11 @@ namespace WinStats
         List<Module> mods;
         HashSet<string> disabled = new HashSet<string>();
         WidgetStyle style;
-        int interval = 1;
+        volatile int interval;  // 0 = adaptive, otherwise fixed seconds
+        volatile bool detailsOpen;
+        readonly AutoResetEvent reschedule = new AutoResetEvent(false);
+        readonly Stopwatch quiet = new Stopwatch();
+        readonly Stopwatch processTimer = new Stopwatch();
         Control ui = new Control();
         Popup popup = new Popup();
         ContextMenuStrip menu = new ContextMenuStrip();
@@ -2988,7 +3450,8 @@ namespace WinStats
             {
                 foreach (string s in Convert.ToString(k.GetValue("Disabled", "")).Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)) disabled.Add(s);
                 style = (WidgetStyle)Math.Max(0, Math.Min(Styles.Length - 1, Convert.ToInt32(k.GetValue("Style", 0))));
-                interval = Math.Max(1, Math.Min(10, Convert.ToInt32(k.GetValue("Interval", 1))));
+                int saved = Convert.ToInt32(k.GetValue("Interval", 0));
+                interval = saved == 1 || saved == 2 || saved == 5 ? saved : 0;
                 Module.PercentSign = Convert.ToInt32(k.GetValue("PercentSign", 0)) != 0;
                 int units = Convert.ToInt32(k.GetValue("IconSize", 0));
                 strip.IconUnits = IconUnits.Contains(units) ? units : 0;
@@ -3003,6 +3466,12 @@ namespace WinStats
                 foreach (Module m in mods.Where(x => x.Readings != null))
                     m.Reading = Math.Max(0, Math.Min(m.Readings.Length - 1, Convert.ToInt32(k.GetValue("Reading." + m.Name, 0))));
             Cooler = new Oasis();
+            popup.VisibleChanged += delegate
+            {
+                detailsOpen = popup.Visible;
+                if (!detailsOpen) wantProcs = false;
+                if (interval == 0) reschedule.Set();
+            };
             BuildMenu();
             foreach (Module m in mods)
             {
@@ -3028,22 +3497,55 @@ namespace WinStats
             worker.Start();
         }
 
+        internal static int PollSeconds(int fixedSeconds, bool interactive, long quietMs, bool saving, bool idle)
+        {
+            if (fixedSeconds > 0) return fixedSeconds;
+            if (interactive || quietMs < 5000) return 1;
+            return saving || idle ? 5 : 2;
+        }
+
+        int NextInterval()
+        {
+            int seconds = interval;
+            bool saving = false, idle = false;
+            bool interactive = detailsOpen || Cooler.Mode > 0;
+            if (seconds == 0 && !interactive && quiet.ElapsedMilliseconds >= 5000)
+            {
+                Native.SYSTEM_POWER_STATUS power;
+                saving = Native.GetSystemPowerStatus(out power) && (power.ACLineStatus == 0 || (power.SystemStatusFlag & 1) != 0);
+                Native.LASTINPUTINFO input = new Native.LASTINPUTINFO { Size = 8 };
+                idle = Native.GetLastInputInfo(ref input) && unchecked((uint)Environment.TickCount - input.Time) >= 60000;
+            }
+            return PollSeconds(seconds, interactive, quiet.ElapsedMilliseconds, saving, idle);
+        }
+
         void Loop()
         {
             Stopwatch sw = Stopwatch.StartNew();
+            quiet.Restart();
             while (running)
             {
-                Thread.Sleep(interval * 1000);
-                double dt = sw.Elapsed.TotalSeconds;
-                sw.Restart();
+                // Changing the interval or opening a popup can shorten a pending 5 s wait.
+                // Keep the original sample time so a wake-up never produces a near-zero delta.
+                long remaining = NextInterval() * 1000 - sw.ElapsedMilliseconds;
+                if (reschedule.WaitOne((int)Math.Max(50, remaining))) continue;
                 lock (Sync)
                 {
+                    if (!running) return;
+                    double dt = sw.Elapsed.TotalSeconds;
+                    sw.Restart();
                     foreach (Module m in mods)
                     {
                         if (disabled.Contains(m.Name) && !(m is CpuModule && Cooler.Mode > 0)) continue;   // the cooler needs the CPU temperature
                         try { m.Update(dt); } catch { }
+                        if (m.Busy) quiet.Restart();
                     }
-                    if (wantProcs) { try { Procs.Sample(dt); } catch { } }
+                    if (wantProcs)
+                    {
+                        double elapsed = processTimer.Elapsed.TotalSeconds;
+                        processTimer.Restart();
+                        try { Procs.Sample(elapsed); } catch { }
+                    }
                 }
                 try { ui.BeginInvoke(new Action(RefreshUi)); } catch { }
             }
@@ -3101,7 +3603,7 @@ namespace WinStats
             if (popup.M == m && (DateTime.UtcNow - popup.HiddenAt).TotalMilliseconds < 400) return;
             lock (Sync)
             {
-                if (m.WantsProcesses) { try { Procs.Sample(0); } catch { } }
+                if (m.WantsProcesses) { processTimer.Restart(); try { Procs.Sample(0); } catch { } }
                 wantProcs = m.WantsProcesses;
                 popup.ShowFor(m, Cursor.Position);
             }
@@ -3184,12 +3686,13 @@ namespace WinStats
                 note.Visible = noteLine.Visible = text != null;
             };
 
-            int[] secs = { 1, 2, 5 };
+            int[] secs = { 0, 1, 2, 5 };
             ToolStripMenuItem rate = new ToolStripMenuItem("Update interval");
             foreach (int sec in secs)
             {
                 int n = sec;
-                ToolStripMenuItem it = new ToolStripMenuItem(n + " s", null, delegate { interval = n; Save(); });
+                ToolStripMenuItem it = new ToolStripMenuItem(n == 0 ? "Adaptive (1–5 s)" : n + " s",
+                    null, delegate { interval = n; reschedule.Set(); Save(); });
                 it.Tag = n;
                 rate.DropDownItems.Add(it);
             }
@@ -3258,7 +3761,7 @@ namespace WinStats
             for (int i = 0; i < Oasis.Modes.Length; i++)
             {
                 int n = i;
-                ToolStripMenuItem it = new ToolStripMenuItem(Oasis.Modes[i], null, delegate { Cooler.SetMode(n); });
+                ToolStripMenuItem it = new ToolStripMenuItem(Oasis.Modes[i], null, delegate { Cooler.SetMode(n); reschedule.Set(); });
                 it.Tag = n;
                 oasis.DropDownItems.Add(it);
             }
@@ -3301,7 +3804,9 @@ namespace WinStats
         void Quit()
         {
             running = false;
+            reschedule.Set();
             Cooler.Stop();
+            lock (Sync) foreach (GpuModule gpu in mods.OfType<GpuModule>()) gpu.CloseDrivers();
             strip.SetSize(0);
             foreach (Module m in mods)
             {
@@ -3321,6 +3826,7 @@ namespace WinStats
             System.Globalization.CultureInfo.DefaultThreadCurrentCulture = en;
             Thread.CurrentThread.CurrentCulture = en;
             List<Module> mods = CreateModules();
+            GpuModule gpu = mods.OfType<GpuModule>().FirstOrDefault();
             if (only != null) mods = mods.Where(m => string.Equals(m.Name, only, StringComparison.OrdinalIgnoreCase)).ToList();
             if (mods.Count == 0) return;
             for (int i = 0; i < (only == null ? 4 : 45); i++)
@@ -3329,6 +3835,7 @@ namespace WinStats
                 Procs.Sample(i == 0 ? 0 : 1);
                 Thread.Sleep(1000);
             }
+            if (gpu != null) gpu.CloseDrivers();
             if (only != null)
             {
                 using (Popup one = new Popup())
