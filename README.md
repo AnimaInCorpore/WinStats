@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/AnimaInCorpore/WinStats/releases/latest"><b>Download WinStats.exe</b></a>
-  &nbsp;·&nbsp; single file, about 122 KiB &nbsp;·&nbsp; nothing to install<br>
+  &nbsp;·&nbsp; single file, about 132 KiB &nbsp;·&nbsp; nothing to install<br>
   <sub>The exe is not code-signed, so Windows SmartScreen may warn on first start
   (<i>More info → Run anyway</i>).</sub>
 </p>
@@ -33,10 +33,10 @@ through graphics drivers already on the machine. No extra software is required.
 
 |     | Module  | Tray icon shows | Click opens |
 |:---:|---------|-----------------|-------------|
-| <img src="docs/modules/cpu.png" width="40" alt=""> | **CPU** | Total load or temperature | History, per-core bars, clock speed, package power, temperature, uptime, power plan and mode with hints, top processes |
-| <img src="docs/modules/gpu.png" width="40" alt=""> | **GPU** | Load or temperature of the busiest (hottest) GPU, or of the one you pick | History, per-GPU load, clocks, temperature, hotspot, power, fan, dedicated and shared memory where available, per-app graphics preference hints |
+| <img src="docs/modules/cpu.png" width="40" alt=""> | **CPU** | Total load, temperature, speed or package power – one icon per ticked reading | History, per-core bars, clock speed, package power, temperature, uptime, power plan and mode with hints, top processes |
+| <img src="docs/modules/gpu.png" width="40" alt=""> | **GPU** | Load, temperature, clock, power or memory used – the highest over all GPUs, or of the one you pick; one icon per ticked reading | History, per-GPU load, clocks, temperature, hotspot, power, fan, dedicated and shared memory where available, per-app graphics preference hints |
 | <img src="docs/modules/memory.png" width="40" alt=""> | **Memory** | Used RAM in % | History, used / available / committed, top processes |
-| <img src="docs/modules/disk.png" width="40" alt=""> | **Disk** | Used space, active time or temperature of the system drive | Read/write speed, active time, free space of all drives, drive temperatures |
+| <img src="docs/modules/disk.png" width="40" alt=""> | **Disk** | Used space, active time, temperature or read + write of the system drive, all drives or the one you pick; one icon per ticked reading | Read/write speed, then each disk (SSD or HDD) with its space, read/write, active time and temperature |
 | <img src="docs/modules/network.png" width="40" alt=""> | **Network** | Upload (red) and download (blue) speed | History, interface, local IP, totals since start |
 | <img src="docs/modules/battery.png" width="40" alt=""> | **Battery** | Charge in % | History, power source, state, time remaining, charge/discharge power, energy, health, voltage, cycle count, energy saver, power mode on battery |
 | <img src="docs/modules/bluetooth.png" width="40" alt=""> | **Bluetooth** | Lowest battery level of the connected devices | Battery level of each paired headset or other device that reports one |
