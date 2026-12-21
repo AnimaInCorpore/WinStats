@@ -436,18 +436,58 @@ namespace WinStats
         public NotifyIcon Tray;
         public IntPtr HIcon;
 
-        // Optional choice of what the tray icon shows (index 0 is the default), offered under "Icon shows".
+        // Optional readings offered under "Icon shows" (e.g. CPU load and temperature). Each ticked reading gets
+        // its own icon: the module's icon shows the first one (Reading), the others get a ReadingIcon each.
         public string[] Readings;
         public int Reading;
+        public int Shown = 1;   // bit i set: reading i has an icon
+        public List<ReadingIcon> Extras = new List<ReadingIcon>();
+
+        // Puts reading n onto icon t (this module or one of its extra icons). Called at the end of Update.
+        public virtual void Present(Module t, int n) { }
+
+        public bool ShowsExtra(ReadingIcon x) { return ((Shown >> x.Index) & 1) != 0 && x.Index != Reading; }
+
+        // Fills the extra icons after Update has sampled.
+        public void PresentExtras()
+        {
+            foreach (ReadingIcon x in Extras)
+            {
+                if (!ShowsExtra(x)) continue;
+                Present(x, x.Index);
+                x.Tooltip = Tooltip;
+                x.Busy = Busy;
+                x.Label = Label;   // e.g. SSD or HDD, after the drive shown
+            }
+        }
 
         // Puts a temperature on the icon; the bar and ring widgets scale it from 0 to 100 °C.
-        protected void ShowTemperature(float c)
+        public void ShowTemperature(float c)
         {
-            IconUnit = "";
-            if (c <= 0) { Value = 0; IconText = "-"; BigText = "n/a"; Push(0); return; }
+            IconUnit = ""; HistoryMax = 100;
+            if (c <= 0) { ShowMissing(); return; }
             Value = U.Clamp01(c / 100f);
             IconText = c.ToString("0") + "°"; BigText = U.Celsius(c);
             Push(c);
+        }
+
+        public void ShowMissing() { Value = 0; IconText = "-"; IconUnit = ""; BigText = "n/a"; Push(0); }
+
+        public void ShowPercent(float pct)
+        {
+            HistoryMax = 100;
+            Value = U.Clamp01(pct / 100f);
+            IconText = pct.ToString("0"); IconUnit = "%"; BigText = pct.ToString("0") + "%";
+            Push(pct);
+        }
+
+        // A value without a fixed scale (clock, watts, throughput): the bar widgets show it against the highest seen.
+        public void ShowAmount(float v, float peak, string text, string unit, string big)
+        {
+            HistoryMax = 0;
+            Value = peak > 0 ? U.Clamp01(v / peak) : 0;
+            IconText = text; IconUnit = unit; BigText = big;
+            Push(v);
         }
 
         public virtual bool Available { get { return true; } }
@@ -460,14 +500,14 @@ namespace WinStats
         public const string Note = "\u0001note", Hint = "\u0001hint", Link = "\u0001link";
         public virtual void Action(string id) { }
 
-        protected void Push(float v)
+        public void Push(float v)
         {
             History.Add(v);
             if (History.Count > 120) History.RemoveAt(0);
         }
 
         // Symbol for the bar and value widgets, drawn into the square r.
-        protected virtual void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        protected internal virtual void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
         {
             Draw.Fit(g, Label.Substring(0, 1), r, ((SolidBrush)b).Color, true);
         }
@@ -501,7 +541,7 @@ namespace WinStats
 
         protected void DrawValue(Graphics g, RectangleF r, Color fg)
         {
-            if (PercentSign && IconUnit.Length > 0) Draw.FitWithSuperscript(g, IconText, IconUnit, r, fg, true);
+            if (IconUnit.Length > 0 && (PercentSign || IconUnit != "%")) Draw.FitWithSuperscript(g, IconText, IconUnit, r, fg, true);
             else Draw.Fit(g, IconText, r, fg, true);
         }
 
@@ -607,6 +647,27 @@ namespace WinStats
                 DrawValue(g, new RectangleF(1, s * 0.4f, s - 2, s * 0.6f), fg);
             }
         }
+    }
+
+    // An extra tray icon for one more reading of a module (e.g. a second CPU icon for the temperature).
+    // The module samples; this only holds what the icon shows. Clicks open the module's popup.
+    class ReadingIcon : Module
+    {
+        public readonly Module Owner;
+        public readonly int Index;
+
+        public ReadingIcon(Module owner, int index)
+        {
+            Owner = owner; Index = index;
+            Name = owner.Name; Label = owner.Label; Color = owner.Color;
+            WantsProcesses = owner.WantsProcesses; Bars = owner.Bars;
+        }
+
+        public override ContextMenuStrip ClickMenu() { return Owner.ClickMenu(); }
+        public override void Update(double dt) { }
+        public override void Details(List<string[]> rows) { Owner.Details(rows); }
+        public override void Action(string id) { Owner.Action(id); }
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b) { Owner.DrawSymbol(g, r, p, b); }
     }
 
     // Snapshot of the active power plan's processor settings and the power mode, plus hints when
@@ -893,14 +954,13 @@ namespace WinStats
         float temp = -1;
         int loadPct;
         PerformanceCounter perf, baseFreq;   // clock speed = base frequency x "% Processor Performance", as in Task Manager
-        float mhz, baseMhz;
+        float mhz, baseMhz, peakMhz, peakWatts;
         PerformanceCounter[] packages = new PerformanceCounter[0];   // CPU package power in mW, where Windows offers it
         float watts;
 
         public CpuModule()
         {
             Name = "CPU"; Label = "CPU"; Color = Color.FromArgb(76, 154, 255); WantsProcesses = true;
-            Readings = new[] { "Load", "Temperature" };
             try
             {
                 // "% Processor Time": the share of time the cores were busy, which Task Manager shows since the
@@ -944,6 +1004,10 @@ namespace WinStats
                 foreach (PerformanceCounter p in packages) p.NextValue();
             }
             catch { packages = new PerformanceCounter[0]; }
+            List<string> readings = new List<string> { "Load", "Temperature" };
+            if (perf != null && baseFreq != null) readings.Add("Speed");
+            if (packages.Length > 0) readings.Add("Package power");
+            Readings = readings.ToArray();
         }
 
         float Load()
@@ -1045,12 +1109,29 @@ namespace WinStats
             int pct = loadPct;
             Tooltip = "CPU " + pct + "%" + (mhz > 0 ? ", " + U.Mhz(mhz) : "") + (watts > 0 ? ", " + watts.ToString("0") + " W" : "") + (temp > 0 ? ", " + U.Celsius(temp) : "")
                 + (power != null && power.Hints(temp).Count > 0 ? "\n☝ Power hint: click for details" : "");
-            if (Reading == 1) { ShowTemperature(temp); return; }
-            IconText = pct.ToString(); IconUnit = "%"; BigText = pct + "%";
-            Push(pct);
+            peakMhz = Math.Max(peakMhz, mhz);
+            peakWatts = Math.Max(peakWatts, watts);
+            Present(this, Reading);
         }
 
-        protected override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        public override void Present(Module t, int n)
+        {
+            switch (Readings[n])
+            {
+                case "Temperature": t.ShowTemperature(temp); break;
+                case "Speed":
+                    if (mhz <= 0) { t.ShowMissing(); break; }
+                    t.ShowAmount(mhz / 1000f, peakMhz / 1000f, (mhz / 1000f).ToString("0.0"), "G", U.Mhz(mhz));
+                    break;
+                case "Package power":
+                    if (watts <= 0) { t.ShowMissing(); break; }
+                    t.ShowAmount(watts, peakWatts, watts.ToString("0"), "W", watts.ToString("0.0") + " W");
+                    break;
+                default: t.ShowPercent(loadPct); break;
+            }
+        }
+
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
         {
             // Chip with pins.
             Outline(g, p, r, 0.22f, 0.22f, 0.56f, 0.56f);
@@ -1222,10 +1303,14 @@ namespace WinStats
         // Stored by name because Windows hands out new LUIDs on every boot.
         public string Selected = "";
 
+        // What the icons show: the chosen GPU, or the highest value over all GPUs.
+        float iconLoad = -1, iconTemp, iconWatts, peakWatts, iconMem = -1;
+        double iconClock, peakClock;
+
         public GpuModule()
         {
             Name = "GPU"; Label = "GPU"; Color = Color.FromArgb(176, 124, 255);
-            Readings = new[] { "Load", "Temperature" };
+            Readings = new[] { "Load", "Temperature", "Clock", "Power", "Memory used" };
             try { if (PerformanceCounterCategory.Exists("GPU Engine")) eng = new PerformanceCounterCategory("GPU Engine"); } catch { }
             try { if (PerformanceCounterCategory.Exists("GPU Adapter Memory")) mem = new PerformanceCounterCategory("GPU Adapter Memory"); } catch { }
             ReadAdapters();
@@ -1691,7 +1776,8 @@ namespace WinStats
 
             // A chosen GPU shows its own values; otherwise the icon shows the busiest load or the highest temperature.
             shown = Selected.Length == 0 ? null : adapters.FirstOrDefault(a => a.Name == Selected);
-            float load = -1, temp = 0;
+            float load = -1, temp = 0, watts = 0, limit = 0, memory = -1;
+            double clock = 0;
             Busy = false;
             foreach (KeyValuePair<string, Perf> kv in pf)
             {
@@ -1701,7 +1787,16 @@ namespace WinStats
                 if (shown != null && kv.Key != shown.Luid) continue;
                 if (measured) load = Math.Max(load, v);
                 temp = Math.Max(temp, kv.Value.Temp);
+                clock = Math.Max(clock, kv.Value.Clock);
+                if (kv.Value.Watts > watts) { watts = kv.Value.Watts; limit = kv.Value.WattsLimit; }
+                Adapter a = Find(kv.Key);
+                long bytes;
+                if (a != null && a.Vram > 0 && m.TryGetValue(kv.Key, out bytes)) memory = Math.Max(memory, Math.Min(100, 100f * bytes / a.Vram));
             }
+            iconLoad = load; iconTemp = temp; iconClock = clock; iconMem = memory;
+            iconWatts = watts;
+            peakClock = Math.Max(peakClock, clock);
+            peakWatts = Math.Max(peakWatts, Math.Max(watts, limit));
             if ((DateTime.UtcNow - prefsRead).TotalSeconds >= 10)
             {
                 prefsRead = DateTime.UtcNow;
@@ -1712,14 +1807,32 @@ namespace WinStats
             int pct = (int)Math.Round(load);
             Tooltip = "GPU " + (load >= 0 ? pct + "%" : "n/a") + (temp > 0 ? ", " + U.Celsius(temp) : "") + (shown != null ? " - " + shown.Name : "")
                 + (Hybrid && everyday.Count > 0 ? "\n☝ Graphics hint" : "");
-            if (Reading == 1) { ShowTemperature(temp); return; }
-            if (load < 0) { Value = 0; IconText = "-"; IconUnit = ""; BigText = "n/a"; Push(0); return; }
-            Value = load / 100f;
-            IconText = pct.ToString(); IconUnit = "%"; BigText = pct + "%";
-            Push(pct);
+            Present(this, Reading);
         }
 
-        protected override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        public override void Present(Module t, int n)
+        {
+            switch (Readings[n])
+            {
+                case "Temperature": t.ShowTemperature(iconTemp); break;
+                case "Clock":
+                    if (iconClock <= 0) { t.ShowMissing(); break; }
+                    t.ShowAmount((float)iconClock / 1000f, (float)peakClock / 1000f, (iconClock / 1000).ToString("0.0"), "G", U.Mhz(iconClock));
+                    break;
+                case "Power":
+                    if (iconWatts <= 0) { t.ShowMissing(); break; }
+                    t.ShowAmount(iconWatts, peakWatts, iconWatts.ToString("0"), "W", iconWatts.ToString("0.0") + " W");
+                    break;
+                case "Memory used":
+                    if (iconMem < 0) t.ShowMissing(); else t.ShowPercent(iconMem);
+                    break;
+                default:
+                    if (iconLoad < 0) t.ShowMissing(); else t.ShowPercent((float)Math.Round(iconLoad));
+                    break;
+            }
+        }
+
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
         {
             // Graphics card with two fans and its slot connector.
             Outline(g, p, r, 0.05f, 0.19f, 0.9f, 0.52f);
@@ -1730,7 +1843,7 @@ namespace WinStats
 
         public override void Details(List<string[]> rows)
         {
-            rows.Add(new[] { "Icon shows", shown != null ? shown.Name : (Reading == 1 ? "Hottest GPU" : "Busiest GPU") });
+            rows.Add(new[] { "Icon shows", shown != null ? shown.Name : (Shown == 1 ? "Busiest GPU" : Shown == 2 ? "Hottest GPU" : "Highest of all GPUs") });
             int i = 0;
             foreach (string luid in perf.Keys.OrderBy(x => x))
             {
@@ -1797,7 +1910,7 @@ namespace WinStats
             Push(pct);
         }
 
-        protected override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
         {
             // Memory module with contact pins.
             Outline(g, p, r, 0.05f, 0.17f, 0.9f, 0.36f);
@@ -1817,129 +1930,280 @@ namespace WinStats
 
     class DiskModule : Module
     {
-        PerformanceCounter read, write, idle;
-        float r, w, active = -1, sysTemp;
-        List<string[]> drives = new List<string[]>();
-        List<string[]> drivesTemps = new List<string[]>();
-        string sys = Path.GetPathRoot(Environment.SystemDirectory);
-        int sysDisk = -1;                                   // physical disk number of the system drive
-        List<int> disks = new List<int>();
+        // One physical disk; the PhysicalDisk counter instances are named like "0 C: D:" (number, then its letters).
+        class Drive
+        {
+            public int Num;
+            public string Model;
+            public string[] Letters;
+            public bool Hdd;   // reports a seek penalty: a spinning disk
+            public PerformanceCounter Read, Write, Idle;
+            public float R, W, Active = -1, Temp;
+            public long Size, Free;
+            public string Title { get { return Model + (Letters.Length > 0 ? " (" + string.Join(" ", Letters) + ")" : ""); } }
+        }
+
+        List<Drive> list = new List<Drive>();
+        string[] instances = new string[0];
+        DateTime listRead = DateTime.MinValue;
+        PerformanceCounter totalRead, totalWrite;
+        float r, w, active = -1, temp, used, peakRate, totalR, totalW;
+        string shownName = "";
+        List<string[]> volumes = new List<string[]>();   // fixed volumes on no listed disk
+        string sys = Path.GetPathRoot(Environment.SystemDirectory).TrimEnd('\\');
         Dictionary<int, string> models = new Dictionary<int, string>();
+        Dictionary<int, bool> spinning = new Dictionary<int, bool>();
         HashSet<int> noTemp = new HashSet<int>();           // drives that do not report a temperature (most USB drives)
+
+        // Which disk the icons follow: "" = the system drive, "*" = all drives together, else a disk's model name.
+        // Stored by model because disk numbers change when drives are plugged in.
+        public string Selected = "";
 
         public DiskModule()
         {
             Name = "Disk"; Label = "SSD"; Color = Color.FromArgb(255, 159, 10); HistoryMax = 0;
+            Readings = new[] { "Used space", "Active time", "Temperature", "Read + write" };
             try
             {
-                read = new PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total");
-                write = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total");
-                // Instances are named like "0 C:" - disk number, then its drive letters.
-                string letter = sys.TrimEnd('\\');
-                string inst = "_Total";
-                foreach (string n in new PerformanceCounterCategory("PhysicalDisk").GetInstanceNames())
-                {
-                    int num;
-                    if (!int.TryParse(n.Split(' ')[0], out num)) continue;
-                    disks.Add(num);
-                    if (n.Split(' ').Skip(1).Any(x => string.Equals(x, letter, StringComparison.OrdinalIgnoreCase))) { inst = n; sysDisk = num; }
-                }
-                disks.Sort();
-                // "Active time" as in Task Manager: the share of time the disk was busy.
-                idle = new PerformanceCounter("PhysicalDisk", "% Idle Time", inst);
-                idle.NextValue();
+                totalRead = new PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", "_Total");
+                totalWrite = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", "_Total");
+                totalRead.NextValue(); totalWrite.NextValue();
             }
-            catch { read = write = idle = null; }
-            Readings = sysDisk >= 0 && DriveTemperature(sysDisk) > 0
-                ? new[] { "Used space", "Active time", "Temperature" } : new[] { "Used space", "Active time" };
+            catch { totalRead = totalWrite = null; }
+            ReadDrives();
+        }
+
+        // Re-enumerates the disks when the counter instances change (a drive plugged in or removed).
+        void ReadDrives()
+        {
+            listRead = DateTime.UtcNow;
+            string[] names;
+            try { names = new PerformanceCounterCategory("PhysicalDisk").GetInstanceNames().Where(x => x != "_Total").OrderBy(x => x).ToArray(); }
+            catch { return; }
+            if (names.SequenceEqual(instances)) return;
+            instances = names;
+            foreach (Drive d in list) foreach (PerformanceCounter c in new[] { d.Read, d.Write, d.Idle }) if (c != null) c.Dispose();
+            List<Drive> fresh = new List<Drive>();
+            foreach (string n in names)
+            {
+                string[] parts = n.Split(' ');
+                int num;
+                if (!int.TryParse(parts[0], out num)) continue;
+                Drive d = new Drive { Num = num, Letters = parts.Skip(1).Where(x => x.Length > 0).ToArray() };
+                d.Model = Model(num);
+                d.Hdd = Spinning(num);
+                try
+                {
+                    d.Read = new PerformanceCounter("PhysicalDisk", "Disk Read Bytes/sec", n);
+                    d.Write = new PerformanceCounter("PhysicalDisk", "Disk Write Bytes/sec", n);
+                    // "Active time" as in Task Manager: the share of time the disk was busy.
+                    d.Idle = new PerformanceCounter("PhysicalDisk", "% Idle Time", n);
+                    d.Read.NextValue(); d.Write.NextValue(); d.Idle.NextValue();
+                }
+                catch { d.Read = d.Write = d.Idle = null; }
+                fresh.Add(d);
+            }
+            list = fresh.OrderBy(x => x.Num).ToList();
+        }
+
+        static IntPtr Open(int n) { return Native.CreateFile(@"\\.\PhysicalDrive" + n, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); }
+
+        // IOCTL_STORAGE_QUERY_PROPERTY with the given property id; null if the drive does not answer.
+        static byte[] Query(IntPtr h, int property)
+        {
+            byte[] query = new byte[12], o = new byte[1024];   // STORAGE_PROPERTY_QUERY
+            BitConverter.GetBytes(property).CopyTo(query, 0);
+            int ret;
+            if (!Native.DeviceIoControl(h, 0x2D1400, query, query.Length, o, o.Length, out ret, IntPtr.Zero)) return null;
+            Array.Resize(ref o, ret);
+            return o;
+        }
+
+        string Model(int n)
+        {
+            string model;
+            if (models.TryGetValue(n, out model)) return model;
+            model = "Disk " + n;
+            IntPtr h = Open(n);
+            if (h != new IntPtr(-1))
+            {
+                try
+                {
+                    // STORAGE_DEVICE_DESCRIPTOR: vendor id offset at byte 12, product id offset at 16.
+                    byte[] o = Query(h, 0);
+                    if (o != null && o.Length > 20)
+                    {
+                        string vendor = Text(o, BitConverter.ToInt32(o, 12)), product = Text(o, BitConverter.ToInt32(o, 16));
+                        if (product.Length > 0)
+                            model = vendor.Length > 0 && !product.StartsWith(vendor, StringComparison.OrdinalIgnoreCase) ? vendor + " " + product : product;
+                    }
+                }
+                finally { Native.CloseHandle(h); }
+            }
+            return models[n] = model;
+        }
+
+        static string Text(byte[] o, int off)
+        {
+            if (off <= 0 || off >= o.Length) return "";
+            int end = off;
+            while (end < o.Length && o[end] != 0) end++;
+            return Encoding.ASCII.GetString(o, off, end - off).Trim();
+        }
+
+        bool Spinning(int n)
+        {
+            bool hdd;
+            if (spinning.TryGetValue(n, out hdd)) return hdd;
+            IntPtr h = Open(n);
+            if (h != new IntPtr(-1))
+            {
+                try
+                {
+                    // StorageDeviceSeekPenaltyProperty: DEVICE_SEEK_PENALTY_DESCRIPTOR.IncursSeekPenalty at byte 8.
+                    // Drives (and USB bridges) that do not answer count as SSDs.
+                    byte[] o = Query(h, 7);
+                    hdd = o != null && o.Length >= 9 && o[8] != 0;
+                }
+                finally { Native.CloseHandle(h); }
+            }
+            return spinning[n] = hdd;
         }
 
         // Temperature of \\.\PhysicalDriveN in °C (NVMe and most internal SATA drives); 0 if unknown.
         float DriveTemperature(int n)
         {
             if (noTemp.Contains(n)) return 0;
-            IntPtr h = Native.CreateFile(@"\\.\PhysicalDrive" + n, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            IntPtr h = Open(n);
             if (h == new IntPtr(-1)) { noTemp.Add(n); return 0; }
             try
             {
-                byte[] query = new byte[12], o = new byte[1024];   // STORAGE_PROPERTY_QUERY
-                int ret;
-                if (!models.ContainsKey(n))
-                {
-                    // StorageDeviceProperty: the product id is at the offset stored at byte 16.
-                    string model = "Disk " + n;
-                    if (Native.DeviceIoControl(h, 0x2D1400, query, query.Length, o, o.Length, out ret, IntPtr.Zero))
-                    {
-                        int off = BitConverter.ToInt32(o, 16), end = off;
-                        while (off > 0 && end < ret && o[end] != 0) end++;
-                        if (off > 0 && end > off) model = Encoding.ASCII.GetString(o, off, end - off).Trim();
-                    }
-                    models[n] = model;
-                }
-                BitConverter.GetBytes(52).CopyTo(query, 0);   // StorageDeviceTemperatureProperty
-                Array.Clear(o, 0, o.Length);
-                // STORAGE_TEMPERATURE_DATA_DESCRIPTOR: InfoCount at 12, first sensor's Temperature at 24 + 2.
-                if (!Native.DeviceIoControl(h, 0x2D1400, query, query.Length, o, o.Length, out ret, IntPtr.Zero)
-                    || ret < 28 || BitConverter.ToUInt16(o, 12) == 0) { noTemp.Add(n); return 0; }
+                // StorageDeviceTemperatureProperty, STORAGE_TEMPERATURE_DATA_DESCRIPTOR:
+                // InfoCount at 12, first sensor's Temperature at 24 + 2.
+                byte[] o = Query(h, 52);
+                if (o == null || o.Length < 28 || BitConverter.ToUInt16(o, 12) == 0) { noTemp.Add(n); return 0; }
                 short c = BitConverter.ToInt16(o, 26);
                 return c > 0 && c < 150 ? c : 0;
             }
             finally { Native.CloseHandle(h); }
         }
 
+        // The disk entries for the selection menu: { key, text }.
+        public List<string[]> DriveChoices()
+        {
+            lock (App.Sync)
+            {
+                List<string[]> c = new List<string[]>();
+                c.Add(new[] { "", "System drive (" + sys + ")" });
+                c.Add(new[] { "*", "All drives" });
+                foreach (Drive d in list) c.Add(new[] { d.Model, d.Title + (d.Hdd ? " - HDD" : "") });
+                return c;
+            }
+        }
+
+        Drive SystemDrive { get { return list.FirstOrDefault(d => d.Letters.Any(x => string.Equals(x, sys, StringComparison.OrdinalIgnoreCase))); } }
+
         public override void Update(double dt)
         {
-            List<string[]> list = new List<string[]>();
-            foreach (DriveInfo d in DriveInfo.GetDrives())
+            if ((DateTime.UtcNow - listRead).TotalSeconds > 30) ReadDrives();
+            foreach (Drive d in list) { d.Size = d.Free = 0; }
+            List<string[]> loose = new List<string[]>();
+            foreach (DriveInfo v in DriveInfo.GetDrives())
             {
                 try
                 {
-                    if (d.DriveType != DriveType.Fixed || !d.IsReady) continue;
-                    string name = d.Name.TrimEnd('\\');
-                    if (!string.IsNullOrEmpty(d.VolumeLabel)) name += " " + d.VolumeLabel;
-                    list.Add(new[] { name, U.Bytes(d.TotalFreeSpace) + " free of " + U.Bytes(d.TotalSize) });
-                    if (string.Equals(d.Name, sys, StringComparison.OrdinalIgnoreCase))
-                        Value = 1f - (float)d.TotalFreeSpace / d.TotalSize;
+                    if (v.DriveType != DriveType.Fixed || !v.IsReady) continue;
+                    string letter = v.Name.TrimEnd('\\');
+                    Drive d = list.FirstOrDefault(x => x.Letters.Any(l => string.Equals(l, letter, StringComparison.OrdinalIgnoreCase)));
+                    if (d != null) { d.Size += v.TotalSize; d.Free += v.TotalFreeSpace; continue; }
+                    string name = letter + (string.IsNullOrEmpty(v.VolumeLabel) ? "" : " " + v.VolumeLabel);
+                    loose.Add(new[] { name, U.Bytes(v.TotalFreeSpace) + " free of " + U.Bytes(v.TotalSize) });
                 }
                 catch { }
             }
-            drives = list;
-            if (read != null)
+            volumes = loose;
+            foreach (Drive d in list)
             {
-                try { r = read.NextValue(); w = write.NextValue(); } catch { }
-                try { active = Math.Max(0, Math.Min(100, 100 - idle.NextValue())); } catch { active = -1; }
+                if (d.Read != null)
+                {
+                    try { d.R = d.Read.NextValue(); d.W = d.Write.NextValue(); } catch { d.R = d.W = 0; }
+                    try { d.Active = Math.Max(0, Math.Min(100, 100 - d.Idle.NextValue())); } catch { d.Active = -1; }
+                }
+                d.Temp = DriveTemperature(d.Num);
             }
-            List<string[]> t = new List<string[]>();
-            sysTemp = 0;
-            foreach (int n in disks)
-            {
-                float c = DriveTemperature(n);
-                if (c <= 0) continue;
-                t.Add(new[] { models[n], U.Celsius(c) });
-                if (n == sysDisk) sysTemp = c;
-            }
-            drivesTemps = t;
-            Busy = active >= 30;
-
-            int pct = (int)Math.Round(Value * 100);
-            Tooltip = "Disk " + sys + " " + pct + "% used" + (active >= 0 ? ", " + active.ToString("0") + "% active" : "")
-                + (sysTemp > 0 ? ", " + U.Celsius(sysTemp) : "");
-            HistoryMax = Reading == 0 ? 0 : 100;
-            if (Reading == 2) { ShowTemperature(sysTemp); return; }
-            if (Reading == 1)
-            {
-                float a = Math.Max(0, active);
-                Value = a / 100f;
-                IconText = a.ToString("0"); IconUnit = "%"; BigText = a.ToString("0") + "%";
-                Push(a);
-                return;
-            }
-            IconText = pct.ToString(); IconUnit = "%"; BigText = pct + "%";
-            Push(r + w);
+            if (totalRead != null) try { totalR = totalRead.NextValue(); totalW = totalWrite.NextValue(); } catch { }
+            ShowSelected();
         }
 
-        protected override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        // Puts the selected disk's last sample on the icons.
+        public void ShowSelected()
         {
+            Drive one = Selected == "*" ? null : (Selected.Length > 0 ? list.FirstOrDefault(d => d.Model == Selected) : null) ?? SystemDrive;
+            if (one != null)
+            {
+                r = one.R; w = one.W; active = one.Active; temp = one.Temp;
+                used = one.Size > 0 ? 1f - (float)one.Free / one.Size : 0;
+                shownName = one.Title;
+                Label = one.Hdd ? "HDD" : "SSD";
+            }
+            else
+            {
+                r = totalR; w = totalW;
+                active = list.Count == 0 ? -1 : list.Max(d => d.Active);
+                temp = list.Count == 0 ? 0 : list.Max(d => d.Temp);
+                long size = list.Sum(d => d.Size), free = list.Sum(d => d.Free);
+                used = size > 0 ? 1f - (float)free / size : 0;
+                shownName = "All drives";
+                Label = list.Count > 0 && list.All(d => d.Hdd) ? "HDD" : "SSD";
+            }
+            Busy = list.Any(d => d.Active >= 30);
+
+            int pct = (int)Math.Round(used * 100);
+            peakRate = Math.Max(peakRate, r + w);
+            Tooltip = (one != null ? "Disk " + string.Join(" ", one.Letters) : "All drives") + " " + pct + "% used"
+                + (active >= 0 ? ", " + active.ToString("0") + "% active" : "") + (temp > 0 ? ", " + U.Celsius(temp) : "");
+            Present(this, Reading);
+        }
+
+        public override void Present(Module t, int n)
+        {
+            switch (Readings[n])
+            {
+                case "Active time":
+                    if (active < 0) t.ShowMissing(); else t.ShowPercent(active);
+                    break;
+                case "Temperature": t.ShowTemperature(temp); break;
+                case "Read + write":
+                {
+                    // 1 decimal below 10 (e.g. "2.5 M"), then whole numbers; units K, M, G per second.
+                    double v = (r + w) / 1024.0;
+                    string unit = "K";
+                    if (v >= 1000) { v /= 1024; unit = "M"; }
+                    if (v >= 1000) { v /= 1024; unit = "G"; }
+                    t.ShowAmount(r + w, peakRate, v < 10 && v > 0 ? v.ToString("0.0") : v.ToString("0"), unit, U.Bytes(r + w) + "/s");
+                    break;
+                }
+                default:
+                    // Used space on the icon; the chart shows the disk traffic, since used space hardly moves.
+                    int pct = (int)Math.Round(used * 100);
+                    t.Value = used; t.HistoryMax = 0;
+                    t.IconText = pct.ToString(); t.IconUnit = "%"; t.BigText = pct + "%";
+                    t.Push(r + w);
+                    break;
+            }
+        }
+
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        {
+            if (Label == "HDD")
+            {
+                // Hard disk: case with a platter and its spindle, and a strip at the bottom.
+                Outline(g, p, r, 0.1f, 0.04f, 0.8f, 0.92f);
+                g.DrawEllipse(p, Box(r, p, 0.24f, 0.14f, 0.52f, 0.52f));
+                g.FillEllipse(b, Box(r, null, 0.43f, 0.33f, 0.14f, 0.14f));
+                Line(g, p, r, 0.3f, 0.82f, 0.7f, 0.82f);
+                return;
+            }
             RectangleF top = Box(r, p, 0.17f, 0.08f, 0.66f, 0.34f);
             RectangleF bottom = Box(r, p, 0.17f, 0.58f, 0.66f, 0.34f);
             g.DrawEllipse(p, top);
@@ -1950,15 +2214,22 @@ namespace WinStats
 
         public override void Details(List<string[]> rows)
         {
+            rows.Add(new[] { "Icon shows", shownName });
             rows.Add(new[] { "Read", U.Bytes(r) + "/s" });
             rows.Add(new[] { "Write", U.Bytes(w) + "/s" });
-            if (active >= 0) rows.Add(new[] { "Active time " + sys.TrimEnd('\\'), active.ToString("0") + "%" });
-            rows.Add(new[] { "Drives", null });
-            rows.AddRange(drives);
-            if (drivesTemps.Count > 0)
+            foreach (Drive d in list)
             {
-                rows.Add(new[] { "Temperatures", null });
-                rows.AddRange(drivesTemps);
+                rows.Add(new[] { d.Title, null });
+                if (d.Size > 0) rows.Add(new[] { (d.Hdd ? "HDD" : "SSD") + " space", U.Bytes(d.Free) + " free of " + U.Bytes(d.Size) });
+                else rows.Add(new[] { "Type", d.Hdd ? "HDD" : "SSD" });
+                rows.Add(new[] { "Read / write", U.Bytes(d.R) + "/s / " + U.Bytes(d.W) + "/s" });
+                if (d.Active >= 0) rows.Add(new[] { "Active time", d.Active.ToString("0") + "%" });
+                if (d.Temp > 0) rows.Add(new[] { "Temperature", U.Celsius(d.Temp) });
+            }
+            if (volumes.Count > 0)
+            {
+                rows.Add(new[] { "Other volumes", null });
+                rows.AddRange(volumes);
             }
         }
     }
@@ -2176,7 +2447,7 @@ namespace WinStats
             Push(pct);
         }
 
-        protected override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
         {
             Outline(g, p, r, 0.05f, 0.20f, 0.76f, 0.60f);
             g.FillRectangle(b, Box(r, null, 0.81f, 0.36f, 0.16f, 0.28f));
@@ -2344,7 +2615,7 @@ namespace WinStats
             Push(low.Level);
         }
 
-        protected override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
         {
             // The Bluetooth rune.
             PointF[] rune = {
@@ -2570,7 +2841,7 @@ namespace WinStats
             return menu;
         }
 
-        protected override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
+        protected internal override void DrawSymbol(Graphics g, RectangleF r, Pen p, Brush b)
         {
             // Monitor on a stand.
             Outline(g, p, r, 0.04f, 0.09f, 0.92f, 0.64f);
@@ -3462,9 +3733,20 @@ namespace WinStats
             {
                 using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key)) gpu.Selected = Convert.ToString(k.GetValue("Gpu", ""));
             }
+            DiskModule disk = mods.OfType<DiskModule>().FirstOrDefault();
+            if (disk != null)
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key)) disk.Selected = Convert.ToString(k.GetValue("Disk", ""));
+            }
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key))
                 foreach (Module m in mods.Where(x => x.Readings != null))
-                    m.Reading = Math.Max(0, Math.Min(m.Readings.Length - 1, Convert.ToInt32(k.GetValue("Reading." + m.Name, 0))));
+                {
+                    // "Readings.X" holds the ticked readings as bits; older versions stored one "Reading.X".
+                    int all = (1 << m.Readings.Length) - 1;
+                    int one = Math.Max(0, Math.Min(m.Readings.Length - 1, Convert.ToInt32(k.GetValue("Reading." + m.Name, 0))));
+                    SetShown(m, Convert.ToInt32(k.GetValue("Readings." + m.Name, 1 << one)) & all);
+                    for (int i = 0; i < m.Readings.Length; i++) m.Extras.Add(new ReadingIcon(m, i));
+                }
             Cooler = new Oasis();
             popup.VisibleChanged += delegate
             {
@@ -3475,13 +3757,19 @@ namespace WinStats
             BuildMenu();
             foreach (Module m in mods)
             {
+                try { m.Update(0); m.PresentExtras(); } catch { }
+            }
+            // Extra icons are created after all modules, so the modules' tray icons keep their ids (and with them
+            // where the user placed them in the taskbar settings).
+            foreach (Module m in Icons)
+            {
                 Module mod = m;
-                try { mod.Update(0); } catch { }
                 mod.Tray = new NotifyIcon();
                 mod.Tray.ContextMenuStrip = menu;
                 mod.Tray.MouseClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Toggle(mod); };
             }
-            strip.Modules = () => mods.Where(m => !disabled.Contains(m.Name)).Reverse().ToList();   // the order the tray uses
+            // The order the tray uses: each module with its extra icons beside it.
+            strip.Modules = () => mods.SelectMany(m => new[] { m }.Concat(m.Extras.Cast<Module>())).Where(IconVisible).Reverse().ToList();
             strip.RenderIcon = (m, size) => Render(m, size, U.Light("SystemUsesLightTheme") ? Color.Black : Color.White, style);
             strip.LeftClick = Toggle;
             strip.Changed = RefreshUi;
@@ -3495,6 +3783,26 @@ namespace WinStats
             worker = new Thread(Loop);
             worker.IsBackground = true;
             worker.Start();
+        }
+
+        // Every tray icon: the modules, then their extra reading icons.
+        IEnumerable<Module> Icons { get { return mods.Concat(mods.SelectMany(m => m.Extras.Cast<Module>())); } }
+
+        bool IconVisible(Module m)
+        {
+            ReadingIcon x = m as ReadingIcon;
+            Module owner = x != null ? x.Owner : m;
+            return !disabled.Contains(owner.Name) && (x == null || owner.ShowsExtra(x));
+        }
+
+        // The module's own icon shows the first ticked reading.
+        static void SetShown(Module m, int bits)
+        {
+            if (bits == 0) bits = 1;
+            m.Shown = bits;
+            int first = 0;
+            while (((bits >> first) & 1) == 0) first++;
+            m.Reading = first;
         }
 
         internal static int PollSeconds(int fixedSeconds, bool interactive, long quietMs, bool saving, bool idle)
@@ -3537,7 +3845,7 @@ namespace WinStats
                     foreach (Module m in mods)
                     {
                         if (disabled.Contains(m.Name) && !(m is CpuModule && Cooler.Mode > 0)) continue;   // the cooler needs the CPU temperature
-                        try { m.Update(dt); } catch { }
+                        try { m.Update(dt); m.PresentExtras(); } catch { }
                         if (m.Busy) quiet.Restart();
                     }
                     if (wantProcs)
@@ -3559,9 +3867,9 @@ namespace WinStats
             lock (Sync)
             {
                 strip.Draw();   // first: it decides whether the tray icons are needed
-                foreach (Module m in mods)
+                foreach (Module m in Icons)
                 {
-                    if (disabled.Contains(m.Name) || strip.Replaces) continue;
+                    if (!IconVisible(m) || strip.Replaces) continue;
                     using (Bitmap bmp = Render(m, size, fg, style))
                     {
                         IntPtr h = bmp.GetHicon();
@@ -3582,9 +3890,9 @@ namespace WinStats
         // With larger icons on the taskbar the tray icons would only repeat them.
         void ShowTrayIcons()
         {
-            foreach (Module m in mods)
+            foreach (Module m in Icons)
             {
-                bool show = !strip.Replaces && !disabled.Contains(m.Name);
+                bool show = !strip.Replaces && IconVisible(m);
                 if (m.Tray.Visible != show) m.Tray.Visible = show;
             }
         }
@@ -3722,7 +4030,36 @@ namespace WinStats
                 }
             };
 
-            // What each icon shows, for modules that offer a choice (e.g. CPU load or temperature).
+            // Which disk the Disk icons follow; the entries are filled in when the menu opens.
+            DiskModule disk = mods.OfType<DiskModule>().FirstOrDefault();
+            ToolStripMenuItem diskMenu = new ToolStripMenuItem("Drive shown");
+            Action fillDisk = delegate
+            {
+                diskMenu.DropDownItems.Clear();
+                foreach (string[] c in disk.DriveChoices())
+                {
+                    string key = c[0];
+                    ToolStripMenuItem it = new ToolStripMenuItem(c[1]);
+                    it.Checked = disk.Selected == key;
+                    it.Click += delegate
+                    {
+                        lock (Sync)
+                        {
+                            disk.Selected = key;
+                            // The icons now follow another disk.
+                            disk.History.Clear();
+                            foreach (ReadingIcon x in disk.Extras) x.History.Clear();
+                            try { disk.ShowSelected(); disk.PresentExtras(); } catch { }
+                        }
+                        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key)) k.SetValue("Disk", key);
+                        RefreshUi();
+                    };
+                    diskMenu.DropDownItems.Add(it);
+                    if (key == "*") diskMenu.DropDownItems.Add(new ToolStripSeparator());
+                }
+            };
+
+            // What the icons show, for modules that offer a choice; each ticked reading gets its own icon.
             ToolStripMenuItem shows = new ToolStripMenuItem("Icon shows");
             foreach (Module m in mods.Where(x => x.Readings != null))
             {
@@ -3736,18 +4073,32 @@ namespace WinStats
                     {
                         lock (Sync)
                         {
-                            mod.Reading = n;
-                            mod.History.Clear();   // the old values are in another unit
-                            try { mod.Update(0); } catch { }
+                            int bits = mod.Shown ^ (1 << n);
+                            if (bits == 0) return;   // keep at least one icon
+                            SetShown(mod, bits);
+                            // The icons may now show other readings, in other units.
+                            mod.History.Clear();
+                            foreach (ReadingIcon x in mod.Extras) x.History.Clear();
+                            try { mod.Present(mod, mod.Reading); mod.PresentExtras(); } catch { }
+                            it.Checked = (bits >> n & 1) != 0;
                         }
-                        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key)) k.SetValue("Reading." + mod.Name, n);
+                        using (RegistryKey k = Registry.CurrentUser.CreateSubKey(Key))
+                        {
+                            k.SetValue("Readings." + mod.Name, mod.Shown);
+                            k.SetValue("Reading." + mod.Name, mod.Reading);   // for older versions
+                        }
                         RefreshUi();
                     };
                     sub.DropDownItems.Add(it);
                 }
                 sub.DropDownOpening += delegate
                 {
-                    for (int i = 0; i < sub.DropDownItems.Count; i++) ((ToolStripMenuItem)sub.DropDownItems[i]).Checked = i == mod.Reading;
+                    for (int i = 0; i < sub.DropDownItems.Count; i++) ((ToolStripMenuItem)sub.DropDownItems[i]).Checked = (mod.Shown >> i & 1) != 0;
+                };
+                // Stay open, so several readings can be ticked in one go.
+                sub.DropDown.Closing += delegate(object s, ToolStripDropDownClosingEventArgs e)
+                {
+                    if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) e.Cancel = true;
                 };
                 shows.DropDownItems.Add(sub);
             }
@@ -3757,6 +4108,7 @@ namespace WinStats
             menu.Items.Add(sizes);
             if (shows.DropDownItems.Count > 0) menu.Items.Add(shows);
             if (gpu != null) { fillGpu(); menu.Items.Add(gpuMenu); }
+            if (disk != null) { fillDisk(); menu.Items.Add(diskMenu); }
             ToolStripMenuItem oasis = new ToolStripMenuItem("OASIS cooler");
             for (int i = 0; i < Oasis.Modes.Length; i++)
             {
@@ -3798,6 +4150,7 @@ namespace WinStats
                 foreach (ToolStripMenuItem it in rate.DropDownItems) it.Checked = (int)it.Tag == interval;
                 auto.Checked = Autostart;
                 if (gpu != null) fillGpu();
+                if (disk != null) fillDisk();
             };
         }
 
@@ -3808,7 +4161,7 @@ namespace WinStats
             Cooler.Stop();
             lock (Sync) foreach (GpuModule gpu in mods.OfType<GpuModule>()) gpu.CloseDrivers();
             strip.SetSize(0);
-            foreach (Module m in mods)
+            foreach (Module m in Icons)
             {
                 m.Tray.Visible = false;
                 m.Tray.Dispose();

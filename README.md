@@ -56,8 +56,13 @@ flyout (the `^` arrow): drag them onto the taskbar, or enable them under
   - **Modules** – switch individual icons on or off
   - **Widget** – how the icons are drawn (see below)
   - **Icon size** – normal tray icons, or larger icons on the taskbar (see below)
-  - **Icon shows** – CPU: load or temperature; GPU: load or temperature; Disk: used space, active time or temperature
+  - **Icon shows** – tick one or more readings; each gets its own icon (the menu stays open for several ticks):
+    CPU: load, temperature, speed, package power; GPU: load, temperature, clock, power, memory used;
+    Disk: used space, active time, temperature, read + write. Units other than % are always shown, e.g. `72°`, `4.8ᴳ` (GHz), `95ᵂ`, `12ᴹ` (MB/s).
+    Windows 11 puts new tray icons in the hidden-icons flyout; turn them on under Settings → Personalization → Taskbar → Other system tray icons, or use a larger **Icon size**.
   - **GPU shown** – which graphics adapter the GPU icon follows: the busiest one (default) or a specific GPU
+  - **Drive shown** – which disk the Disk icons follow: the system drive (default), all drives together, or a specific disk.
+    The label and symbol switch to **HDD** for a spinning disk (one that reports a seek penalty); the popup lists every disk.
   - **OASIS cooler** – controls an XMG OASIS liquid cooler over Bluetooth (off by default, see below)
   - **Update interval** – Adaptive (1–5 s) or a fixed 1, 2 or 5 seconds
   - **Start with Windows**
